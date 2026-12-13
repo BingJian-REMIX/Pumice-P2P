@@ -31,8 +31,23 @@ public enum OsFamily
 public static class PlatformSupport
 {
     private static readonly Lazy<OsFamily> _os = new(DetectOs);
-    private static readonly Lazy<bool> _quic = new(ProbeQuic);
+    private static readonly Lazy<bool> _quicListen = new(ProbeQuicListen);
+    private static readonly Lazy<bool> _quicConnect = new(ProbeQuicConnect);
     private static readonly Lazy<string> _quicReason = new(BuildQuicReason);
+    private static readonly Lazy<string> _quicConnectReason = new(BuildQuicConnectReason);
+
+    /// <summary>
+    /// Android 上能监听但连不出去的确切原因。
+    /// 真机实测（Android 15 / arm64 / .NET 10.0.16）：libmsquic.so 能加载、QuicListener 能监听、
+    /// 外部客户端能连入并完成收发；但 QuicConnection 握手时校验对端证书，
+    /// 会走 System.Net.Security.CertificateValidation → Interop.Crypto → 找不到
+    /// libSystem.Security.Cryptography.Native.OpenSsl 而抛 TypeInitializationException。
+    /// 即 dotnet/runtime#115450，报告时无 workaround。监听方向不校验对端证书，故不受影响。
+    /// </summary>
+    private const string AndroidConnectGap =
+        ".NET for Android 不提供 OpenSSL 原生加密层（libSystem.Security.Cryptography.Native.OpenSsl），" +
+        "而 QuicConnection 握手要校验对端证书，必然走到该层，于是抛 TypeInitializationException" +
+        "（dotnet/runtime#115450，目前无 workaround）。监听方向不校验对端证书，不受此影响。";
 
     /// <summary>当前操作系统族。</summary>
     public static OsFamily Os => _os.Value;
@@ -56,11 +71,28 @@ public static class PlatformSupport
         return build > 0 ? $"{name} (build {build})" : name;
     }
 
-    /// <summary>当前平台能否建立 QUIC 隧道（决定 <see cref="P2PTunnel"/> 是否可用）。</summary>
-    public static bool QuicSupported => _quic.Value;
+    /// <summary>
+    /// 能否以「房主」身份监听 QUIC，等对方连入。Android 上为 true（见 <see cref="AndroidConnectGap"/>）。
+    /// </summary>
+    public static bool QuicListenSupported => _quicListen.Value;
 
-    /// <summary>QUIC 不可用的原因与处理办法；可用时返回空串。</summary>
+    /// <summary>
+    /// 能否以「加入者」身份对外发起 QUIC 连接。Android 上为 false。
+    /// </summary>
+    public static bool QuicConnectSupported => _quicConnect.Value;
+
+    /// <summary>
+    /// 能否建立双向都完整的 QUIC 隧道。为 false 时仍可能可以监听，
+    /// 判 <see cref="P2PTunnel"/> 是否可用请用 <see cref="QuicListenSupported"/> 或
+    /// <see cref="P2PTunnel.IsSupported"/>。
+    /// </summary>
+    public static bool QuicSupported => QuicListenSupported && QuicConnectSupported;
+
+    /// <summary>QUIC 整体不可用的原因与处理办法；可用时返回空串。</summary>
     public static string QuicUnavailableReason => _quicReason.Value;
+
+    /// <summary>无法发起 QUIC 连接的原因；可用时返回空串。可能只是单向受限（Android）。</summary>
+    public static string QuicConnectUnavailableReason => _quicConnectReason.Value;
 
     /// <summary>能否做 X25519 密钥交换（内置纯托管实现，正常平台恒为 true）。</summary>
     public static bool X25519Supported => P2PIdentity.IsSupported;
@@ -69,8 +101,8 @@ public static class PlatformSupport
     public static string X25519UnavailableReason => P2PIdentity.UnsupportedReason;
 
     /// <summary>
-    /// 能否完成一次完整直连。为 false 时 <see cref="P2PTunnel"/> 一定用不了，
-    /// 但候选收集、打洞、握手码可能仍然可用（macOS 就属于这种）。
+    /// 能否完成一次**双向都完整**的直连。为 false 时 <see cref="P2PTunnel"/> 仍可能可用：
+    /// Android 能当房主被连入，只是不能当加入者连出去（见 <see cref="QuicListenSupported"/>）。
     /// </summary>
     public static bool TunnelReady => X25519Supported && QuicSupported;
 
@@ -78,7 +110,9 @@ public static class PlatformSupport
     public static string Summary
         => TunnelReady
             ? $"{OsName}：QUIC 与 X25519 均可用，支持完整直连"
-            : $"{OsName}：QUIC 不可用，隧道不可用；X25519（内置实现）可用，候选收集与 UDP 打洞仍可工作";
+            : QuicListenSupported && X25519Supported
+                ? $"{OsName}：可作房主被连入；不能作加入者对外发起 QUIC 连接。X25519（内置实现）可用"
+                : $"{OsName}：QUIC 不可用，隧道不可用；X25519（内置实现）可用，候选收集与 UDP 打洞仍可工作";
 
     private static OsFamily DetectOs()
     {
@@ -91,10 +125,29 @@ public static class PlatformSupport
         return OsFamily.Unknown;
     }
 
-    private static bool ProbeQuic()
+    private static bool ProbeQuicListen()
     {
         try { return System.Net.Quic.QuicListener.IsSupported; }
         catch { return false; }
+    }
+
+    /// <summary>
+    /// 发起方向能不能用。注意 <c>QuicListener.IsSupported</c> 在 Android 上返回 true 会误导 ——
+    /// 它只说明 MsQuic 加载成功，不说明证书校验能走通。这一条是实测出来的平台缺口。
+    /// </summary>
+    private static bool ProbeQuicConnect()
+    {
+        if (!QuicListenSupported) return false;
+        if (Os == OsFamily.Android) return false;
+        return true;
+    }
+
+    private static string BuildQuicConnectReason()
+    {
+        if (QuicConnectSupported) return "";
+        // 能监听、但不能连出去 —— 目前只有 Android 会落到这里
+        if (QuicListenSupported) return AndroidConnectGap;
+        return BuildQuicReason();
     }
 
     /// <summary>
@@ -104,6 +157,8 @@ public static class PlatformSupport
     private static string BuildQuicReason()
     {
         if (QuicSupported) return "";
+        // 能监听、连不出去：把话说明白，别让人误以为整个 QUIC 都废了
+        if (QuicListenSupported) return "监听方向可用，但无法作为加入者发起连接。" + AndroidConnectGap;
         return Os switch
         {
             OsFamily.Windows =>
@@ -117,9 +172,9 @@ public static class PlatformSupport
                 "因此 macOS 上 QuicListener.IsSupported 恒为 false。" +
                 "隧道功能不可用，但候选收集、UDP 打洞与握手码仍可正常工作。",
             OsFamily.Android =>
-                ".NET for Android 不随运行时附送 libmsquic，MsQuic 官方也只支持 Windows 与 Linux" +
-                "（Android 属于无保证的 best-effort）。隧道需要自行交叉编译 libmsquic.so 并打进 APK，" +
-                "在此之前隧道功能不可用，候选收集、UDP 打洞与握手码仍可正常工作。",
+                "Android 上 .NET 不随运行时附送 libmsquic，需要把交叉编译的 libmsquic.so 打进 APK" +
+                "（放进 lib/<abi>/ 即可被 .NET 自动探测到），在此之前连监听也不可用。" +
+                "打进去之后监听可用，但发起连接仍受下述限制：" + AndroidConnectGap,
             _ =>
                 "当前系统无法加载 .NET QUIC（MsQuic）。请确认运行时附带 libmsquic，" +
                 "并检查系统防火墙是否放行 UDP。"

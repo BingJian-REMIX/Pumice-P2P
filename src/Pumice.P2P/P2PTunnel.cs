@@ -82,13 +82,23 @@ public sealed class P2PTunnel : IDisposable
     public DateTime LastActivityUtc => _lastActivity;
 
     /// <summary>
-    /// 当前平台能否跑 QUIC：Windows 由运行时自带 MsQuic，Linux 需要系统装 libmsquic，
-    /// macOS 没有 MsQuic 后端。判定逻辑集中在 <see cref="PlatformSupport"/>。
+    /// 当前平台能否以**房主**身份启动 QUIC 监听（被对方连入）。
+    /// Windows 由运行时自带 MsQuic，Linux 需要系统装 libmsquic，macOS 没有 MsQuic 后端，
+    /// Android 能监听（但连不出去，见 <see cref="CanConnect"/>）。判定集中在 <see cref="PlatformSupport"/>。
     /// </summary>
-    public static bool IsSupported => PlatformSupport.QuicSupported;
+    public static bool IsSupported => PlatformSupport.QuicListenSupported;
 
-    /// <summary>不支持时的原因与处理办法（按平台给出，不再是一句「需要 Windows 11」）。</summary>
+    /// <summary>
+    /// 当前平台能否以**加入者**身份对外发起 QUIC 连接。
+    /// Android 上为 false：.NET 缺少 OpenSSL 加密层，握手校验对端证书时会抛异常。
+    /// </summary>
+    public static bool CanConnect => PlatformSupport.QuicConnectSupported;
+
+    /// <summary>监听不可用时的原因与处理办法（按平台给出，不再是一句「需要 Windows 11」）。</summary>
     public static string UnsupportedReason => PlatformSupport.QuicUnavailableReason;
+
+    /// <summary>发起连接不可用时的原因；可用时为空串。</summary>
+    public static string ConnectUnsupportedReason => PlatformSupport.QuicConnectUnavailableReason;
 
     public bool Busy => _listener is not null || _connection is not null;
 
@@ -147,7 +157,7 @@ public sealed class P2PTunnel : IDisposable
     /// </summary>
     public async Task<int> ConnectAsync(int localUdpPort, IPEndPoint peerEndPoint, int preferredProxyPort, CancellationToken ct = default)
     {
-        EnsureQuicAvailable();
+        EnsureCanConnect();
         EnsureFresh();
         _cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
 
@@ -522,8 +532,19 @@ public sealed class P2PTunnel : IDisposable
     /// </summary>
     private static void EnsureQuicAvailable()
     {
-        if (PlatformSupport.QuicSupported) return;
+        if (PlatformSupport.QuicListenSupported) return;
         throw new PlatformNotSupportedException(
-            $"当前平台无法建立 QUIC 隧道。{PlatformSupport.QuicUnavailableReason}");
+            $"当前平台无法启动 QUIC 监听。{PlatformSupport.QuicUnavailableReason}");
+    }
+
+    /// <summary>
+    /// 发起方向的守卫。Android 能监听却连不出去，这一层必须单独拦，
+    /// 否则用户会看到「监听没问题」却在连接时收到一句莫名其妙的 TypeInitializationException。
+    /// </summary>
+    private static void EnsureCanConnect()
+    {
+        if (PlatformSupport.QuicConnectSupported) return;
+        throw new PlatformNotSupportedException(
+            $"当前平台无法发起 QUIC 连接。{PlatformSupport.QuicConnectUnavailableReason}");
     }
 }

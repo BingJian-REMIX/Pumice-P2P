@@ -100,7 +100,32 @@ int proxyPort = await tunnel.ConnectAsync(47810, peerEndPoint, preferredProxyPor
 | 候选收集（内网 / IPv6 / UPnP / STUN） | ✅ | ✅ | ✅ | ⚠️ 组播需 `MulticastLock`，且 Android 17 起需本地网络权限 |
 | UDP 打洞 | ✅ | ✅ | ✅ | ✅ |
 | 握手码编解码、X25519 身份 | ✅ | ✅ | ✅ | ✅ 内置纯托管实现 |
-| QUIC 隧道（`P2PTunnel`） | ✅ 运行时自带 MsQuic | ⚠️ 需 `libmsquic` | ❌ .NET 无 macOS 后端 | ❌ 需自行交叉编译 `libmsquic.so` 并打进 APK |
+| QUIC 隧道（`P2PTunnel`） | ✅ 运行时自带 MsQuic | ⚠️ 需 `libmsquic` | ❌ .NET 无 macOS 后端 | ⚠️ **只能当房主**：把 `libmsquic.so` 打进 APK 后可监听、可被连入；不能当加入者，见下 |
+
+### Android：能当房主，不能当加入者（已真机验证）
+
+Android 15 / arm64 / .NET 10.0.16 实测结论，不是推测：
+
+- `libmsquic.so` 放进 `lib/<abi>/` 后 .NET 能自动探测到，`QuicListener.IsSupported` 为 true；
+- `QuicListener` 能正常监听，**桌面客户端可以连入并完成 TLS 1.3 握手与双向收发**（实测 echo 往返 357 ms）；
+- 但 `QuicConnection.ConnectAsync` 必然失败 —— 握手时校验对端证书走
+  `System.Net.Security.CertificateValidation.BuildChainAndVerifyProperties` →
+  `Interop.Crypto` → `DllNotFoundException: libSystem.Security.Cryptography.Native.OpenSsl`，
+  因为 Android 的加密实现是另一套 JNI shim（`...Native.Android`），而这条代码路径无视了它。
+  这是 dotnet/runtime[#115450](https://github.com/dotnet/runtime/issues/115450)，报告时无 workaround。
+- 顺带排除的假设：`QuicListener.IsSupported` 返回 true **不代表能用**（它只说明 MsQuic 加载成功）；
+  换成 `ServerCertificateContext` 传证书也绕不过；而 `SslStream`（TCP + TLS 1.3）在 Android 上完全正常，
+  所以问题精确地局限在 `System.Net.Quic` 的发起方向。
+
+因此 `PlatformSupport` 区分两个方向：
+
+```csharp
+PlatformSupport.QuicListenSupported    // Android: true   —— 能当房主
+PlatformSupport.QuicConnectSupported   // Android: false  —— 不能当加入者
+PlatformSupport.QuicSupported          // 两者都满足；Android 上为 false
+```
+
+`P2PTunnel.IsSupported` 取监听方向（Android 上为 true），`P2PTunnel.CanConnect` 取发起方向（Android 上为 false）。
 
 X25519 全部走库内置的纯托管实现（`Curve25519`），不再依赖系统加密库 ——
 这样 Android 上「ECDiffieHellman 没有 Montgomery 曲线」就不再是问题。
@@ -110,13 +135,18 @@ X25519 全部走库内置的纯托管实现（`Curve25519`），不再依赖系�
 按平台给出可操作的指令，而不是一句「需要 Windows 11」。调用方在动手前先查：
 
 ```csharp
-if (!PlatformSupport.TunnelReady)
+if (!PlatformSupport.QuicListenSupported)
 {
-    // Summary 一行话可直出日志或关于页：例如
-    // "macOS 15.1：QUIC 不可用，隧道不可用；X25519（内置实现）可用，候选收集与 UDP 打洞仍可工作"
+    // 连房主都当不了：隧道完全用不了，但候选收集 / 打洞 / 握手码仍可继续
     Console.WriteLine(PlatformSupport.Summary);
     Console.WriteLine(PlatformSupport.QuicUnavailableReason);
-    return;   // 隧道用不了，但候选收集 / 打洞 / 握手码仍可继续
+    return;
+}
+
+if (!PlatformSupport.QuicConnectSupported)
+{
+    // 能当房主、不能当加入者（Android 就是这种）—— 用户想「加入别人的房间」时先如实说明
+    Console.WriteLine(PlatformSupport.QuicConnectUnavailableReason);
 }
 ```
 
