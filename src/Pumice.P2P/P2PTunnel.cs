@@ -75,20 +75,14 @@ public sealed class P2PTunnel : IDisposable
     /// <summary>最后一次在这条链路上看到动静的时间（UTC）。用于判断「还活着吗」。</summary>
     public DateTime LastActivityUtc => _lastActivity;
 
-    /// <summary>当前平台能否跑 QUIC（Windows 需要 MsQuic，随 .NET 运行时分发）。</summary>
-    public static bool IsSupported
-    {
-        get
-        {
-            try { return QuicListener.IsSupported; }
-            catch { return false; }
-        }
-    }
+    /// <summary>
+    /// 当前平台能否跑 QUIC：Windows 由运行时自带 MsQuic，Linux 需要系统装 libmsquic，
+    /// macOS 没有 MsQuic 后端。判定逻辑集中在 <see cref="PlatformSupport"/>。
+    /// </summary>
+    public static bool IsSupported => PlatformSupport.QuicSupported;
 
-    /// <summary>不支持时的说明。</summary>
-    public static string UnsupportedReason =>
-        "当前系统的 .NET QUIC（MsQuic）不可用。需要 Windows 11 / Windows Server 2022 及以上，" +
-        "或安装最新的 .NET 运行时。";
+    /// <summary>不支持时的原因与处理办法（按平台给出，不再是一句「需要 Windows 11」）。</summary>
+    public static string UnsupportedReason => PlatformSupport.QuicUnavailableReason;
 
     public bool Busy => _listener is not null || _connection is not null;
 

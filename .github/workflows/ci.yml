@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-test:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      # QUIC 隧道依赖 MsQuic：Windows 随运行时分发，Linux 需要系统装包，macOS 没有后端。
+      # 装不上不算失败 —— 相关用例内部会先查 PlatformSupport.QuicSupported 再决定是否执行。
+      - name: 安装 libmsquic（仅 Linux）
+        if: runner.os == 'Linux'
+        run: |
+          set +e
+          sudo apt-get update -qq
+          sudo apt-get install -y libmsquic
+          if [ $? -ne 0 ]; then
+            echo "默认源没有 libmsquic，补微软源后重试"
+            wget -q "https://packages.microsoft.com/config/ubuntu/$(lsb_release -rs)/packages-microsoft-prod.deb" -O /tmp/ms.deb \
+              && sudo dpkg -i /tmp/ms.deb \
+              && sudo apt-get update -qq \
+              && sudo apt-get install -y libmsquic
+          fi
+          echo "libmsquic 就绪情况：$(ldconfig -p | grep -c msquic) 个条目（0 表示缺失，隧道用例会跳过）"
+
+      - name: 构建
+        run: dotnet build Pumice.P2P.slnx -c Release --nologo
+
+      - name: 测试
+        run: dotnet test Pumice.P2P.slnx -c Release --no-build --nologo --logger "console;verbosity=normal"

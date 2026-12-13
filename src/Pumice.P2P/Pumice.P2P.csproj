@@ -1,6 +1,13 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
+    <!--
+      单目标 net10.0。原本想同时给 net8.0，但那不划算：
+      1) .NET 8 的 LTS 支持已于 2026-11 结束，net9 是 STS 更早；
+      2) 更要紧的是 net8.0 里 System.Net.Quic 整个命名空间仍是「预览 API」，
+         编译要开 EnablePreviewFeatures，且**每个消费者项目**也得跟着开 —— 净收益为负。
+      跨平台指的是操作系统维度（Windows / Linux / macOS），不是目标框架维度。
+    -->
     <TargetFramework>net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
@@ -15,11 +22,18 @@
     <RepositoryUrl>https://github.com/RLRS-Studio/Pumice-P2P</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
     <IsPackable>true</IsPackable>
+
+    <PackageTags>p2p;nat;stun;udp;hole-punching;quic;tunnel</PackageTags>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
   </PropertyGroup>
 
+  <ItemGroup>
+    <None Include="..\..\README.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
+
   <!--
-    只用 BCL：System.Net.Quic 自 .NET 7 起随运行时提供，
-    不需要任何 NuGet 依赖。Linux 上需要系统安装 libmsquic。
+    只用 BCL：System.Net.Quic 自 .NET 7 起随运行时提供，不需要任何 NuGet 依赖。
+    平台差异（MsQuic / libmsquic / macOS 无后端）由 PlatformSupport 在运行期探测。
   -->
 
 </Project>
