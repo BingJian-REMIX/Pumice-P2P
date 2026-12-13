@@ -70,8 +70,13 @@ public class TunnelRoutingTests
         // 而不是悄悄落到默认端口上 —— 否则一个写错的服务名会连到完全不相干的后端。
         var proxy = join.AddServiceProxy("does-not-exist", 0);
 
-        var ex = await Record.ExceptionAsync(() => RoundTripAsync(proxy, "ping"));
-        Assert.NotNull(ex);
+        // 被拒的表现按平台不同：Windows 上读操作直接抛异常，Linux 上表现为 EOF（读回 0 字节）。
+        // 所以不能断言「一定抛异常」，只断言那条唯一的硬事实：拿不到默认后端的回包。
+        string? reply = null;
+        var ex = await Record.ExceptionAsync(async () => reply = await RoundTripAsync(proxy, "ping"));
+
+        if (ex is null)
+            Assert.True(string.IsNullOrEmpty(reply), $"未登记的服务名居然拿到了回包：{reply}");
     }
 
     // ===== 辅助 =====
