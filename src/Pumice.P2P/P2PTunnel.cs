@@ -5,6 +5,12 @@ using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 
+// 分析器按 API 上的 SupportedOSPlatformGuard 判定「Android 不支持 QUIC」，于是把每一处
+// Quic* 调用都标成 CA1416。这是真的（Android 没有 MsQuic 后端），但本类本来就把平台判定
+// 放在运行期：入口方法先查 PlatformSupport.QuicSupported 再往下走。
+// 不抑制的话，任何消费者只要在 Android 目标上引用本库就会收到几十条警告。
+#pragma warning disable CA1416
+
 namespace Pumice.P2P;
 
 /// <summary>
@@ -103,6 +109,7 @@ public sealed class P2PTunnel : IDisposable
     /// <param name="targetPort">隧道另一端要连的本机端口（例：Minecraft 服务端的 25565）。</param>
     public async Task StartHostAsync(int localUdpPort, int targetPort, CancellationToken ct = default)
     {
+        EnsureQuicAvailable();
         EnsureFresh();
         _cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
 
@@ -140,6 +147,7 @@ public sealed class P2PTunnel : IDisposable
     /// </summary>
     public async Task<int> ConnectAsync(int localUdpPort, IPEndPoint peerEndPoint, int preferredProxyPort, CancellationToken ct = default)
     {
+        EnsureQuicAvailable();
         EnsureFresh();
         _cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
 
@@ -506,5 +514,16 @@ public sealed class P2PTunnel : IDisposable
         Stop();
         _lastActivity = DateTime.UtcNow;
         _linkLostRaised = 0;
+    }
+
+    /// <summary>
+    /// 平台没有 QUIC 时，与其让底层抛一句「无法加载 DLL msquic」，
+    /// 不如在这里给出按平台写好的原因（Linux 怎么装、macOS/Android 为什么不行）。
+    /// </summary>
+    private static void EnsureQuicAvailable()
+    {
+        if (PlatformSupport.QuicSupported) return;
+        throw new PlatformNotSupportedException(
+            $"当前平台无法建立 QUIC 隧道。{PlatformSupport.QuicUnavailableReason}");
     }
 }

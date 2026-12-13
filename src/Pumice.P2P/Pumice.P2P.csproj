@@ -32,6 +32,14 @@
   </ItemGroup>
 
   <!--
+    内置的纯托管 X25519（Curve25519.cs）是 internal：它是实现细节，
+    不是对外 API。测试要直接跑 RFC 7748 向量，所以放开给测试程序集。
+  -->
+  <ItemGroup>
+    <InternalsVisibleTo Include="Pumice.P2P.Tests" />
+  </ItemGroup>
+
+  <!--
     只用 BCL：System.Net.Quic 自 .NET 7 起随运行时提供，不需要任何 NuGet 依赖。
     平台差异（MsQuic / libmsquic / macOS 无后端）由 PlatformSupport 在运行期探测。
   -->

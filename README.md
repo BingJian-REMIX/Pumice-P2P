@@ -94,13 +94,17 @@ int proxyPort = await tunnel.ConnectAsync(47810, peerEndPoint, preferredProxyPor
 运行时要求 **.NET 10**。`System.Net.Quic` 随运行时提供，本库没有任何 NuGet 依赖。
 各平台的能力差异不在代码里分叉，而是由 `PlatformSupport` 在运行期探测：
 
-| 能力 | Windows 10 1809+ / 11 | Linux | macOS |
-|---|---|---|---|
-| STUN 探测、NAT 行为识别 | ✅ | ✅ | ✅ |
-| 候选收集（内网 / IPv6 / UPnP / STUN） | ✅ | ✅ | ✅ |
-| UDP 打洞 | ✅ | ✅ | ✅ |
-| 握手码编解码、X25519 身份 | ✅ | ✅ | ⚠️ 取决于系统加密库 |
-| QUIC 隧道（`P2PTunnel`） | ✅ 运行时自带 MsQuic | ⚠️ 需 `libmsquic` | ❌ .NET 无 macOS 后端 |
+| 能力 | Windows 10 1809+ / 11 | Linux | macOS | Android |
+|---|---|---|---|---|
+| STUN 探测、NAT 行为识别 | ✅ | ✅ | ✅ | ✅ |
+| 候选收集（内网 / IPv6 / UPnP / STUN） | ✅ | ✅ | ✅ | ⚠️ 组播需 `MulticastLock`，且 Android 17 起需本地网络权限 |
+| UDP 打洞 | ✅ | ✅ | ✅ | ✅ |
+| 握手码编解码、X25519 身份 | ✅ | ✅ | ✅ | ✅ 内置纯托管实现 |
+| QUIC 隧道（`P2PTunnel`） | ✅ 运行时自带 MsQuic | ⚠️ 需 `libmsquic` | ❌ .NET 无 macOS 后端 | ❌ 需自行交叉编译 `libmsquic.so` 并打进 APK |
+
+X25519 全部走库内置的纯托管实现（`Curve25519`），不再依赖系统加密库 ——
+这样 Android 上「ECDiffieHellman 没有 Montgomery 曲线」就不再是问题。
+公钥固定 64 字节 `(u‖y)`，与历史版本一致；只给 32 字节 `u` 也接受。
 
 ⚠️ 项的处理办法写在 `PlatformSupport.QuicUnavailableReason` / `X25519UnavailableReason` 里，
 按平台给出可操作的指令，而不是一句「需要 Windows 11」。调用方在动手前先查：
@@ -109,7 +113,7 @@ int proxyPort = await tunnel.ConnectAsync(47810, peerEndPoint, preferredProxyPor
 if (!PlatformSupport.TunnelReady)
 {
     // Summary 一行话可直出日志或关于页：例如
-    // "macOS 15.1：QUIC 不可用；X25519 均可用，支持完整直连"
+    // "macOS 15.1：QUIC 不可用，隧道不可用；X25519（内置实现）可用，候选收集与 UDP 打洞仍可工作"
     Console.WriteLine(PlatformSupport.Summary);
     Console.WriteLine(PlatformSupport.QuicUnavailableReason);
     return;   // 隧道用不了，但候选收集 / 打洞 / 握手码仍可继续

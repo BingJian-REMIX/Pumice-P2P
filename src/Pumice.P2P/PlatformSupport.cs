@@ -1,12 +1,17 @@
 namespace Pumice.P2P;
 
+// 这里必然要碰 QuicListener.IsSupported，而它被标注成仅在 windows/linux/osx 可用 ——
+// 但「探测某个平台支不支持」本身就是跨平台代码该做的事，压掉这条分析器告警。
+#pragma warning disable CA1416
+
 /// <summary>运行库所在的操作系统族。</summary>
 public enum OsFamily
 {
     Unknown = 0,
     Windows = 1,
     Linux = 2,
-    MacOS = 3
+    MacOS = 3,
+    Android = 4
 }
 
 /// <summary>
@@ -39,6 +44,8 @@ public static class PlatformSupport
         OsFamily.Windows => WindowsName(),
         OsFamily.Linux => $"Linux {Environment.OSVersion.Version}",
         OsFamily.MacOS => $"macOS {Environment.OSVersion.Version}",
+        // Android 的 OSVersion 报的是内核版本，对用户没什么意义，只留系统名
+        OsFamily.Android => "Android",
         _ => $"{Environment.OSVersion.Platform} {Environment.OSVersion.Version}"
     };
 
@@ -55,7 +62,7 @@ public static class PlatformSupport
     /// <summary>QUIC 不可用的原因与处理办法；可用时返回空串。</summary>
     public static string QuicUnavailableReason => _quicReason.Value;
 
-    /// <summary>当前平台能否做 X25519 密钥交换（决定握手码与身份是否可用）。</summary>
+    /// <summary>能否做 X25519 密钥交换（内置纯托管实现，正常平台恒为 true）。</summary>
     public static bool X25519Supported => P2PIdentity.IsSupported;
 
     /// <summary>X25519 不可用的原因；可用时返回空串。</summary>
@@ -71,10 +78,13 @@ public static class PlatformSupport
     public static string Summary
         => TunnelReady
             ? $"{OsName}：QUIC 与 X25519 均可用，支持完整直连"
-            : $"{OsName}：{(QuicSupported ? "" : "QUIC 不可用；")}{(X25519Supported ? "" : "X25519 不可用；")}仅部分功能可用";
+            : $"{OsName}：QUIC 不可用，隧道不可用；X25519（内置实现）可用，候选收集与 UDP 打洞仍可工作";
 
     private static OsFamily DetectOs()
     {
+        // Android 必须排在 Linux 前面：OperatingSystem.IsLinux() 在 Android 上也返回 true，
+        // 判反了就会把手机报成 Linux，然后给出一条「apt install libmsquic」这种没法执行的建议。
+        if (OperatingSystem.IsAndroid()) return OsFamily.Android;
         if (OperatingSystem.IsWindows()) return OsFamily.Windows;
         if (OperatingSystem.IsLinux()) return OsFamily.Linux;
         if (OperatingSystem.IsMacOS()) return OsFamily.MacOS;
@@ -106,6 +116,10 @@ public static class PlatformSupport
                 ".NET 的 QUIC 依赖 MsQuic，而 MsQuic 官方不提供 macOS 版本，" +
                 "因此 macOS 上 QuicListener.IsSupported 恒为 false。" +
                 "隧道功能不可用，但候选收集、UDP 打洞与握手码仍可正常工作。",
+            OsFamily.Android =>
+                ".NET for Android 不随运行时附送 libmsquic，MsQuic 官方也只支持 Windows 与 Linux" +
+                "（Android 属于无保证的 best-effort）。隧道需要自行交叉编译 libmsquic.so 并打进 APK，" +
+                "在此之前隧道功能不可用，候选收集、UDP 打洞与握手码仍可正常工作。",
             _ =>
                 "当前系统无法加载 .NET QUIC（MsQuic）。请确认运行时附带 libmsquic，" +
                 "并检查系统防火墙是否放行 UDP。"
