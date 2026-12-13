@@ -322,3 +322,5 @@ dotnet pack src/Pumice.P2P/Pumice.P2P.csproj -c Release -o artifacts
 - 房主侧不会「等不到对方就放弃」：`StartHostAsync` / `AutoLinker.EstablishAsync`（Host 角色）
   返回时链路还没建立，要由调用方按自己的策略决定等多久（用 `PeerConnected` 计时即可）
 - 跨网段仍需人工握手码：局域网发现只在同一广播域内有效
+- `Stop()` 不等待网络收尾就返回（为了不卡调用线程），因此**紧接着用同一个 UDP 端口重新起监听
+  可能撞上「端口被占用」**。要立刻重连的场合，`Stop()` 与 `StartHostAsync` 之间留约 300 毫秒
