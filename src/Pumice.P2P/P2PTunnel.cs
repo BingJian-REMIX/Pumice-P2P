@@ -4,6 +4,7 @@ using System.Net.Security;
 using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using System.Text;
 
 // 分析器按 API 上的 SupportedOSPlatformGuard 判定「Android 不支持 QUIC」，于是把每一处
 // Quic* 调用都标成 CA1416。这是真的（Android 没有 MsQuic 后端），但本类本来就把平台判定
@@ -14,17 +15,22 @@ using System.Security.Cryptography.X509Certificates;
 namespace Pumice.P2P;
 
 /// <summary>
-/// 广域网直连的隧道：把 Minecraft 的 TCP 连接塞进一条 QUIC 连接里。
+/// 广域网直连的隧道：把 TCP 连接塞进一条 QUIC 连接里。
 /// <code>
-/// Minecraft 客户端 ──TCP──&gt; 127.0.0.1:25565（本地代理）
-///                                 │
-///                          每条 TCP 连接 = 一条 QUIC 双向流
-///                                 │
-///                         对方启动器 ──TCP──&gt; 127.0.0.1:对方的 MC 端口
+/// 本地客户端 ──TCP──&gt; 127.0.0.1:25565（本地代理）
+///                           │
+///                    每条 TCP 连接 = 一条 QUIC 双向流
+///                           │
+///                   对方 ──TCP──&gt; 127.0.0.1:目标端口
 /// </code>
 /// 为什么要走 QUIC 而不是裸 TCP：QUIC 自带 TLS 加密与丢包重传，
 /// 而我们拿到的只是一个 NAT 洞，链路质量没保证；另外 QUIC 的多流正好映射多个 TCP 连接
-/// （Minecraft 会开好几条），自己造 TCP-over-UDP 会重蹈 TCP-in-TCP 的性能陷阱。
+/// （一个客户端会开好几条），自己造 TCP-over-UDP 会重蹈 TCP-in-TCP 的性能陷阱。
+/// <para>
+/// 房主侧支持**流级服务路由**：一条隧道可以被多个软件共用，每条流自己声明要连哪个服务
+/// （见 <see cref="StartHostAsync"/> 的 <c>services</c> 与 <see cref="AddServiceProxy"/>），
+/// 因此单个 QUIC 连接、单个 UDP 端口就能承载整个软件生态，而不是每个服务开一条隧道。
+/// </para>
 /// </summary>
 public sealed class P2PTunnel : IDisposable
 {
@@ -46,6 +52,18 @@ public sealed class P2PTunnel : IDisposable
 
     /// <summary>每条数据流的第一个字节：这一条只是保活心跳，不转发任何数据。</summary>
     private const byte ChanPing = 2;
+
+    /// <summary>
+    /// 每条数据流的第一个字节：这一条自带目标服务名（后跟 1 字节长度 + UTF-8 名称），
+    /// 房主据此把流转到对应的本地服务，而不是默认端口。中枢靠它用一个连接承载多个软件。
+    /// </summary>
+    private const byte ChanRoute = 3;
+
+    /// <summary>服务名的最大字节数（长度前缀只有 1 字节，留出上限防止读到大包）。</summary>
+    private const int MaxServiceNameBytes = 128;
+
+    /// <summary>流被拒时的 QUIC 中止码：房主不认识这个服务名（或房主没开服务路由）。</summary>
+    private const int RouteNoSuchService = 0x5003;
 
     /// <summary>心跳的应答字节（内容无所谓，收到就算活着）。</summary>
     private const byte Pong = 1;
@@ -69,17 +87,18 @@ public sealed class P2PTunnel : IDisposable
     private CancellationTokenSource? _cts;
     private QuicListener? _listener;
     private QuicConnection? _connection;
-    private TcpListener? _proxy;
+    /// <summary>本地代理端口。一个隧道可以有多个：默认服务一个，每个具名服务再各一个。</summary>
+    private readonly List<TcpListener> _proxies = new();
 
-    private DateTime _lastActivity = DateTime.UtcNow;
+    private long _lastActivityTicks = DateTime.UtcNow.Ticks;
     private int _linkLostRaised;
     private bool _disposed;
 
     /// <summary>判定链路已断（参数是人话描述）。UI 应当提示可以重连，而不是继续显示「已连接」。</summary>
     public event Action<string>? LinkLost;
 
-    /// <summary>最后一次在这条链路上看到动静的时间（UTC）。用于判断「还活着吗」。</summary>
-    public DateTime LastActivityUtc => _lastActivity;
+    /// <summary>最后一次在这条链路上看到动静的时间（UTC）。中枢接多台设备时取最近的那一次。</summary>
+    public DateTime LastActivityUtc => new(Interlocked.Read(ref _lastActivityTicks), DateTimeKind.Utc);
 
     /// <summary>
     /// 当前平台能否以**房主**身份启动 QUIC 监听（被对方连入）。
@@ -116,8 +135,13 @@ public sealed class P2PTunnel : IDisposable
     /// （同一个源端口才能命中刚才在 NAT 上戳开的映射）。
     /// </summary>
     /// <param name="localUdpPort">本地 UDP 端口（与握手码里通告的一致）。</param>
-    /// <param name="targetPort">隧道另一端要连的本机端口（例：Minecraft 服务端的 25565）。</param>
-    public async Task StartHostAsync(int localUdpPort, int targetPort, CancellationToken ct = default)
+    /// <param name="targetPort">默认目标端口：流没有声明服务时（含老版本对端）一律走这里。</param>
+    /// <param name="services">
+    /// 可选的服务名 → 本地端口表。声明了服务的流会按名查表，查不到则直接断开该流。
+    /// 中枢要同时服务多个软件时用它：一个 UDP 端口、一条 QUIC 连接即可承载全部。
+    /// </param>
+    public async Task StartHostAsync(int localUdpPort, int targetPort, CancellationToken ct = default,
+                                     IReadOnlyDictionary<string, int>? services = null)
     {
         EnsureQuicAvailable();
         EnsureFresh();
@@ -143,11 +167,12 @@ public sealed class P2PTunnel : IDisposable
         };
 
         _listener = await QuicListener.ListenAsync(options, _cts.Token).ConfigureAwait(false);
-        _ = Task.Run(() => AcceptLoopAsync(targetPort, _cts.Token), _cts.Token);
+        _ = Task.Run(() => AcceptLoopAsync(targetPort, services, _cts.Token), _cts.Token);
 
         // 房主不主动心跳（它是被连的一方），改由看门狗盯「多久没动静」：
         // 对端一旦拔网线或笔记本合盖，QUIC 不会立刻报错，只有静默时间能说明问题。
-        _ = Task.Run(() => HostWatchdogAsync(_cts.Token), _cts.Token);
+        // 注意看门狗是**每条连接一个**（见 ServeHostConnectionAsync）：中枢同时接着多台设备，
+        // 拿实例级的最后活动时间去判，一台在传数据就会把另一台掉线掩盖掉。
     }
 
     // ===== 加入者：连对方，并在本机开 Minecraft 要连的端口 =====
@@ -190,13 +215,44 @@ public sealed class P2PTunnel : IDisposable
         if (!await HandshakeAsClientAsync(control, _cts.Token).ConfigureAwait(false))
             throw new InvalidOperationException("对方没通过身份验证（会话密钥不一致）");
 
-        _proxy = BindProxy(preferredProxyPort, out var port);
-        _ = Task.Run(() => ProxyLoopAsync(_proxy, _connection, _cts.Token), _cts.Token);
+        var proxy = BindProxy(preferredProxyPort, out var port);
+        AddProxy(proxy);
+        _ = Task.Run(() => ProxyLoopAsync(proxy, _connection, _cts.Token, service: null), _cts.Token);
 
         // 心跳由加入者发：它持有那条 QUIC 连接，也只有它在持续观察对端。
         // 不是为了「显得在线」——NAT 的映射一段时间没流量就被回收，洞没了隧道也就断了。
         _ = Task.Run(() => KeepAliveLoopAsync(_connection, _cts.Token), _cts.Token);
         return port;
+    }
+
+    /// <summary>
+    /// 在已建立的隧道上再开一个本地代理端口，专供某个具名服务。
+    /// 房主在 <see cref="StartHostAsync"/> 里注册了服务表时，本机连这个端口就等于连对方那个服务。
+    /// 一个 QUIC 连接可以同时挂多个这样的端口，因此不必为每个软件单独开隧道。
+    /// </summary>
+    /// <param name="service">服务名，必须与房主注册的完全一致（区分大小写）。</param>
+    /// <param name="preferredProxyPort">优先占用的本地端口，被占则顺延；传 0 表示从 25565 附近开始挑。</param>
+    /// <returns>实际监听的本地端口。</returns>
+    public int AddServiceProxy(string service, int preferredProxyPort = 0)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentException.ThrowIfNullOrWhiteSpace(service);
+
+        if (Encoding.UTF8.GetByteCount(service) > MaxServiceNameBytes)
+            throw new ArgumentException($"服务名最多 {MaxServiceNameBytes} 字节", nameof(service));
+
+        var connection = _connection ?? throw new InvalidOperationException("隧道还没连上，先调 ConnectAsync");
+        var ct = _cts?.Token ?? throw new InvalidOperationException("隧道还没连上，先调 ConnectAsync");
+
+        var proxy = BindProxy(preferredProxyPort <= 0 ? PreferredProxyPort : preferredProxyPort, out var port);
+        AddProxy(proxy);
+        _ = Task.Run(() => ProxyLoopAsync(proxy, connection, ct, service), ct);
+        return port;
+    }
+
+    private void AddProxy(TcpListener proxy)
+    {
+        lock (_proxies) _proxies.Add(proxy);
     }
 
     /// <summary>挑一个空闲的本地端口。被占用时不要硬抢 —— 用户本机可能正开着服务端。</summary>
@@ -242,12 +298,15 @@ public sealed class P2PTunnel : IDisposable
     public void Stop()
     {
         try { _cts?.Cancel(); } catch { /* 取消本身不会失败 */ }
-        try { _proxy?.Stop(); } catch { }
+        lock (_proxies)
+        {
+            foreach (var p in _proxies) { try { p.Stop(); } catch { } }
+            _proxies.Clear();
+        }
         try { _listener?.DisposeAsync().AsTask().Wait(TimeSpan.FromMilliseconds(300)); } catch { }
         try { _connection?.CloseAsync(0).AsTask().Wait(TimeSpan.FromMilliseconds(300)); } catch { }
         _listener = null;
         _connection = null;
-        _proxy = null;
         _cts?.Dispose();
         _cts = null;
     }
@@ -261,7 +320,7 @@ public sealed class P2PTunnel : IDisposable
 
     // ===== 房主端循环 =====
 
-    private async Task AcceptLoopAsync(int targetPort, CancellationToken ct)
+    private async Task AcceptLoopAsync(int targetPort, IReadOnlyDictionary<string, int>? services, CancellationToken ct)
     {
         while (!ct.IsCancellationRequested && _listener is not null)
         {
@@ -272,16 +331,40 @@ public sealed class P2PTunnel : IDisposable
 
             _ = Task.Run(async () =>
             {
-                try { await ServeHostConnectionAsync(connection, targetPort, ct).ConfigureAwait(false); }
+                try { await ServeHostConnectionAsync(connection, targetPort, services, ct).ConfigureAwait(false); }
                 catch { /* 单个连接出问题不影响监听本身 */ }
             }, ct);
         }
     }
 
-    private async Task ServeHostConnectionAsync(QuicConnection connection, int targetPort, CancellationToken ct)
+    private async Task ServeHostConnectionAsync(QuicConnection connection, int targetPort,
+                                                IReadOnlyDictionary<string, int>? services, CancellationToken ct)
     {
+        // 这条连接自己的「最后活动时刻」与「已报过断线」标记：
+        // 中枢同时接着多台设备，这两个状态都必须按连接分开算 ——
+        // 共用一份的话，一台在传数据会把另一台掉线掩盖掉，而一台掉线会让其余连接再也报不出断线。
+        var lastActivityTicks = DateTime.UtcNow.Ticks;
+        var linkLostRaised = 0;
+
+        void Touch()
+        {
+            var now = DateTime.UtcNow.Ticks;
+            Interlocked.Exchange(ref lastActivityTicks, now);
+            Interlocked.Exchange(ref _lastActivityTicks, now);
+        }
+
+        void ReportLost(string reason)
+        {
+            if (Interlocked.Exchange(ref linkLostRaised, 1) != 0) return;
+            LinkLost?.Invoke(reason);
+        }
+
         await using (connection)
         {
+            _ = Task.Run(() => HostWatchdogAsync(
+                () => new DateTime(Interlocked.Read(ref lastActivityTicks), DateTimeKind.Utc),
+                ReportLost, ct), ct);
+
             await using var control = await connection.AcceptInboundStreamAsync(ct).ConfigureAwait(false);
             if (!await HandshakeAsHostAsync(control, ct).ConfigureAwait(false))
             {
@@ -302,19 +385,36 @@ public sealed class P2PTunnel : IDisposable
                         await using (stream)
                         {
                             // 每条流的第一个字节说明这条流是干嘛的：心跳就地答一句就关，
-                            // 其余的才去连本机 MC（这个字节不转发，是隧道自己的开销）。
+                            // 带服务名的查表决定连本地哪个端口，其余的走默认端口
+                            // （这个字节不转发，是隧道自己的开销）。
                             var kind = await ReadExactlyAsync(stream, 1, ct).ConfigureAwait(false);
-                            if (kind.Length == 1 && kind[0] == ChanPing)
+                            if (kind.Length != 1) return;
+
+                            if (kind[0] == ChanPing)
                             {
-                                NoteActivity();
+                                Touch();
                                 await stream.WriteAsync(new[] { Pong }, ct).ConfigureAwait(false);
                                 await stream.FlushAsync(ct).ConfigureAwait(false);
                                 return;
                             }
 
+                            var port = targetPort;
+                            if (kind[0] == ChanRoute)
+                            {
+                                var service = await ReadServiceNameAsync(stream, ct).ConfigureAwait(false);
+                                if (service is null) return;
+
+                                if (services is null || !services.TryGetValue(service, out port))
+                                {
+                                    // 未登记的服务名：明确中止，别让对端在一条永远不会通的流上等超时。
+                                    stream.Abort(QuicAbortDirection.Both, RouteNoSuchService);
+                                    return;
+                                }
+                            }
+
                             using var tcp = new TcpClient();
-                            await tcp.ConnectAsync(IPAddress.Loopback, targetPort, ct).ConfigureAwait(false);
-                            NoteActivity();
+                            await tcp.ConnectAsync(IPAddress.Loopback, port, ct).ConfigureAwait(false);
+                            Touch();
                             await PumpAsync(stream, tcp.GetStream(), ct).ConfigureAwait(false);
                         }
                     }
@@ -326,9 +426,9 @@ public sealed class P2PTunnel : IDisposable
 
     // ===== 加入者端循环 =====
 
-    private async Task ProxyLoopAsync(TcpListener proxy, QuicConnection connection, CancellationToken ct)
+    private async Task ProxyLoopAsync(TcpListener proxy, QuicConnection connection, CancellationToken ct, string? service)
     {
-        proxy.Start();
+        // proxy 在 BindProxy 里已经 Start 过，这里不再重复启动。
         while (!ct.IsCancellationRequested)
         {
             TcpClient tcp;
@@ -341,11 +441,26 @@ public sealed class P2PTunnel : IDisposable
                 {
                     await using var stream = await connection.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, ct)
                                                              .ConfigureAwait(false);
-                    await stream.WriteAsync(new[] { ChanData }, ct).ConfigureAwait(false);
+
+                    if (service is null)
+                    {
+                        // 默认服务：只发信道类型，房主按它自己的默认端口处理（老版本对端也懂这一种）
+                        await stream.WriteAsync(new[] { ChanData }, ct).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        var name = Encoding.UTF8.GetBytes(service);
+                        var head = new byte[2 + name.Length];
+                        head[0] = ChanRoute;
+                        head[1] = (byte)name.Length;
+                        name.CopyTo(head, 2);
+                        await stream.WriteAsync(head, ct).ConfigureAwait(false);
+                    }
+
                     using (tcp)
                         await PumpAsync(stream, tcp.GetStream(), ct).ConfigureAwait(false);
                 }
-                catch { /* Minecraft 断开连接时会直接重置，属正常收尾 */ }
+                catch { /* 客户端断开连接时会直接重置，属正常收尾 */ }
             }, ct);
         }
     }
@@ -399,23 +514,25 @@ public sealed class P2PTunnel : IDisposable
         }
     }
 
-    /// <summary>房主侧看门狗：只看「多久没动静」，不动手发包。Minecraft 没在传数据时尤其需要它。</summary>
-    private async Task HostWatchdogAsync(CancellationToken ct)
+    /// <summary>房主侧看门狗：只看「这条连接多久没动静」，不动手发包。没有数据在传时尤其需要它。</summary>
+    /// <param name="lastActivity">读这条连接的最后活动时刻（每条连接各自独立）。</param>
+    /// <param name="reportLost">只报一次断线：同一条连接的心跳超时与看门狗可能同时到。</param>
+    private async Task HostWatchdogAsync(Func<DateTime> lastActivity, Action<string> reportLost, CancellationToken ct)
     {
         while (!ct.IsCancellationRequested)
         {
             try { await Task.Delay(TimeSpan.FromSeconds(5), ct).ConfigureAwait(false); }
             catch (OperationCanceledException) { return; }
 
-            var silence = DateTime.UtcNow - _lastActivity;
+            var silence = DateTime.UtcNow - lastActivity();
             if (silence < HostSilenceLimit) continue;
 
-            ReportLinkLost($"超过 {(int)silence.TotalSeconds} 秒没收到对方任何数据，链路断了");
+            reportLost($"超过 {(int)silence.TotalSeconds} 秒没收到对方任何数据，链路断了");
             return;
         }
     }
 
-    private void NoteActivity() => _lastActivity = DateTime.UtcNow;
+    private void NoteActivity() => Interlocked.Exchange(ref _lastActivityTicks, DateTime.UtcNow.Ticks);
 
     private void ReportLinkLost(string reason)
     {
@@ -433,11 +550,30 @@ public sealed class P2PTunnel : IDisposable
         await Task.WhenAll(ab, ba).ConfigureAwait(false);
     }
 
-    private TcpListener BindProxy(int preferred, out int port)
+    /// <summary>
+    /// 绑定并**立即启动**一个本地代理端口。
+    /// 不能沿用「先试探空闲、再真正监听」的写法：中枢会一口气开好几个代理端口，
+    /// 试探与实际监听之间的窗口足以让两个代理挑中同一个端口，第二个就会在后台静默失败。
+    /// </summary>
+    private static TcpListener BindProxy(int preferred, out int port)
     {
-        port = PickFreePort(preferred);
-        if (port == 0) throw new InvalidOperationException($"本机 {preferred} 附近的端口都被占用了");
-        return new TcpListener(IPAddress.Loopback, port);
+        var start = preferred > 0 ? preferred : PreferredProxyPort;
+        for (var i = 0; i < ProxyPortTries; i++)
+        {
+            var candidate = start + i;
+            var listener = new TcpListener(IPAddress.Loopback, candidate);
+            try
+            {
+                listener.Start();
+                port = candidate;
+                return listener;
+            }
+            catch (SocketException)
+            {
+                try { listener.Stop(); } catch { }
+            }
+        }
+        throw new InvalidOperationException($"本机 {start} 附近的端口都被占用了");
     }
 
     // ===== 应用层身份认证 =====
@@ -504,6 +640,24 @@ public sealed class P2PTunnel : IDisposable
         return read == count ? buffer : buffer[..read];
     }
 
+    /// <summary>
+    /// 读「1 字节长度 + UTF-8 服务名」（<see cref="ChanRoute"/> 之后的那一段）。
+    /// 长度非法或流提前结束返回 null，调用方据此直接关流。
+    /// </summary>
+    private static async Task<string?> ReadServiceNameAsync(Stream stream, CancellationToken ct)
+    {
+        var lenBuf = await ReadExactlyAsync(stream, 1, ct).ConfigureAwait(false);
+        if (lenBuf.Length != 1) return null;
+
+        var len = lenBuf[0];
+        if (len == 0 || len > MaxServiceNameBytes) return null;
+
+        var nameBuf = await ReadExactlyAsync(stream, len, ct).ConfigureAwait(false);
+        if (nameBuf.Length != len) return null;
+
+        return Encoding.UTF8.GetString(nameBuf);
+    }
+
     // ===== 证书 =====
 
     /// <summary>
@@ -522,7 +676,7 @@ public sealed class P2PTunnel : IDisposable
     private void EnsureFresh()
     {
         Stop();
-        _lastActivity = DateTime.UtcNow;
+        Interlocked.Exchange(ref _lastActivityTicks, DateTime.UtcNow.Ticks);
         _linkLostRaised = 0;
     }
 

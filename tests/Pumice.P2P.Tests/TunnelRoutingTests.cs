@@ -1,0 +1,168 @@
+using System.Net;
+using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Text;
+using Xunit;
+
+namespace Pumice.P2P.Tests;
+
+/// <summary>
+/// 流级服务路由：房主注册多个具名服务，加入者按名字各开一个本地代理端口，
+/// 验证同一条 QUIC 连接能把不同流送到不同后端。
+/// 中枢就是靠这个用一个 UDP 端口承载整个软件生态，而不是每个软件开一条隧道。
+/// </summary>
+public class TunnelRoutingTests
+{
+    [Fact]
+    public async Task NamedService_RoutesStreamToItsOwnBackend()
+    {
+        // 没有 MsQuic 后端的平台（macOS）或不能发起的平台（Android）跳过：
+        // 这条用例需要真实 QUIC 连接，两端缺一不可。
+        if (!P2PTunnel.IsSupported || !P2PTunnel.CanConnect) return;
+
+        await using var alpha = new EchoBackend("alpha");
+        await using var beta = new EchoBackend("beta");
+        await using var fallback = new EchoBackend("default");
+
+        var secret = RandomNumberGenerator.GetBytes(32);
+        var hostUdp = P2PTunnel.PickFreeUdpPort(47000);
+        var joinUdp = P2PTunnel.PickFreeUdpPort(47100);
+
+        using var host = new P2PTunnel(secret);
+        await host.StartHostAsync(hostUdp, fallback.Port, services: new Dictionary<string, int>
+        {
+            ["alpha"] = alpha.Port,
+            ["beta"] = beta.Port
+        });
+
+        using var join = new P2PTunnel(secret);
+        var defaultProxy = await join.ConnectAsync(joinUdp, new IPEndPoint(IPAddress.Loopback, hostUdp), 0);
+
+        var alphaProxy = join.AddServiceProxy("alpha", 0);
+        var betaProxy = join.AddServiceProxy("beta", 0);
+
+        // 三个代理端口必须互不相同，否则下面的断言会串台
+        Assert.Equal(3, new[] { defaultProxy, alphaProxy, betaProxy }.Distinct().Count());
+
+        Assert.Equal("alpha:ping", await RoundTripAsync(alphaProxy, "ping"));
+        Assert.Equal("beta:ping", await RoundTripAsync(betaProxy, "ping"));
+        Assert.Equal("default:ping", await RoundTripAsync(defaultProxy, "ping"));
+    }
+
+    [Fact]
+    public async Task UnknownService_IsRejectedInsteadOfFallingBackToDefault()
+    {
+        if (!P2PTunnel.IsSupported || !P2PTunnel.CanConnect) return;
+
+        await using var only = new EchoBackend("only");
+
+        var secret = RandomNumberGenerator.GetBytes(32);
+        var hostUdp = P2PTunnel.PickFreeUdpPort(47200);
+        var joinUdp = P2PTunnel.PickFreeUdpPort(47300);
+
+        using var host = new P2PTunnel(secret);
+        await host.StartHostAsync(hostUdp, only.Port);
+
+        using var join = new P2PTunnel(secret);
+        await join.ConnectAsync(joinUdp, new IPEndPoint(IPAddress.Loopback, hostUdp), 0);
+
+        // 房主没注册任何服务名，此时带名字的流必须被拒，
+        // 而不是悄悄落到默认端口上 —— 否则一个写错的服务名会连到完全不相干的后端。
+        var proxy = join.AddServiceProxy("does-not-exist", 0);
+
+        var ex = await Record.ExceptionAsync(() => RoundTripAsync(proxy, "ping"));
+        Assert.NotNull(ex);
+    }
+
+    // ===== 辅助 =====
+
+    private static async Task<string> RoundTripAsync(int port, string text)
+    {
+        using var client = await ConnectWithRetryAsync(port);
+        var stream = client.GetStream();
+
+        await stream.WriteAsync(Encoding.UTF8.GetBytes(text));
+        await stream.FlushAsync();
+
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var buffer = new byte[256];
+        var n = await stream.ReadAsync(buffer, timeout.Token);
+        return Encoding.UTF8.GetString(buffer, 0, n);
+    }
+
+    private static async Task<TcpClient> ConnectWithRetryAsync(int port)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while (true)
+        {
+            var client = new TcpClient();
+            try
+            {
+                await client.ConnectAsync(IPAddress.Loopback, port);
+                return client;
+            }
+            catch when (DateTime.UtcNow < deadline)
+            {
+                client.Dispose();
+                await Task.Delay(50);
+            }
+        }
+    }
+
+    /// <summary>回显后端：把收到的内容原样返回，前面加上自己的标记，便于断言流被送到了哪个后端。</summary>
+    private sealed class EchoBackend : IAsyncDisposable
+    {
+        private readonly string _tag;
+        private readonly TcpListener _listener;
+        private readonly CancellationTokenSource _cts = new();
+        private readonly Task _loop;
+
+        public EchoBackend(string tag)
+        {
+            _tag = tag;
+            _listener = new TcpListener(IPAddress.Loopback, 0);
+            _listener.Start();
+            Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+            _loop = Task.Run(AcceptLoopAsync);
+        }
+
+        public int Port { get; }
+
+        private async Task AcceptLoopAsync()
+        {
+            while (!_cts.IsCancellationRequested)
+            {
+                TcpClient client;
+                try { client = await _listener.AcceptTcpClientAsync(_cts.Token); }
+                catch { return; }
+
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        using (client)
+                        {
+                            var stream = client.GetStream();
+                            var buffer = new byte[256];
+                            int n;
+                            while ((n = await stream.ReadAsync(buffer, _cts.Token)) > 0)
+                            {
+                                var reply = Encoding.UTF8.GetBytes(_tag + ":" + Encoding.UTF8.GetString(buffer, 0, n));
+                                await stream.WriteAsync(reply, _cts.Token);
+                            }
+                        }
+                    }
+                    catch { /* 隧道被拆时流会直接断，属正常收尾 */ }
+                });
+            }
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            await _cts.CancelAsync();
+            _listener.Stop();
+            try { await _loop; } catch { }
+            _cts.Dispose();
+        }
+    }
+}

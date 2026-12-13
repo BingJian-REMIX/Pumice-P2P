@@ -76,6 +76,41 @@ int proxyPort = await tunnel.ConnectAsync(47810, peerEndPoint, preferredProxyPor
 // 之后把游戏客户端连到 127.0.0.1:proxyPort
 ```
 
+## 一个隧道承载多个服务（中枢）
+
+中枢要同时服务多个软件时，不必为每个软件开一条隧道：房主注册一张服务表，
+加入者按名字各挂一个本地代理端口，同一条 QUIC 连接按流分流。
+
+```csharp
+// 房主：服务名 → 本机端口。没有声明服务的流走 targetPort
+await host.StartHostAsync(localUdpPort: 47810, targetPort: 25565, services: new Dictionary<string, int>
+{
+    ["mc"]     = 25565,
+    ["brain"]  = 8920,
+    ["chert"]  = 8921
+});
+
+// 加入者：连一次，再按需挂多个本地代理端口
+int def       = await join.ConnectAsync(47810, peerEndPoint, preferredProxyPort: 25565); // 默认服务
+int brainPort = join.AddServiceProxy("brain");   // 连 127.0.0.1:brainPort 即到对方的 brain
+int chertPort = join.AddServiceProxy("chert");   // 同上，各自独立的一个本地端口
+```
+
+路由信息放在每条流的首字节，不占 ALPN、不加握手往返：
+
+| 首字节 | 含义 |
+|---|---|
+| `1`（`ChanData`） | 默认服务，交给房主的 `targetPort` |
+| `2`（`ChanPing`） | 心跳，房主就地回一句 `Pong` |
+| `3`（`ChanRoute`） | 具名服务，后跟 1 字节长度 + UTF-8 名称 |
+
+老版本对端只会发 `1` / `2`，因此这条扩展不破坏互通。房主没注册服务表、
+或对端请求了未登记的名字时，该流会被中止（中止码 `0x5003`），
+**不会悄悄回退到默认端口** —— 否则一个写错的服务名会连到完全不相干的后端。
+
+一个隧道实例可以接多台设备（`AcceptLoopAsync` 是循环，每条连接独立服务、独立判超时），
+所以「一台机器当中枢、多个客户端接入」不需要开多个实例。
+
 ## 线协议
 
 | 项         | 值                                               | 说明                          |
@@ -149,6 +184,11 @@ if (!PlatformSupport.QuicConnectSupported)
     Console.WriteLine(PlatformSupport.QuicConnectUnavailableReason);
 }
 ```
+
+**拓扑上的直接后果**：任何含 Android 的连接，都必须由非 Android 那一端发起。
+也就是说不能假定「谁先主动谁就是加入者」，而应在信令阶段交换
+`PlatformSupport.QuicConnectSupported`，由有能力的一端去连、受限的一端监听。
+两端都是 Android 时无解，只能走中继或等上游修复。
 
 Linux 装 `libmsquic`：
 
