@@ -113,6 +113,36 @@ int chertPort = join.AddServiceProxy("chert");   // 同上，各自独立的一�
 一个隧道实例可以接多台设备（`AcceptLoopAsync` 是循环，每条连接独立服务、独立判超时），
 所以「一台机器当中枢、多个客户端接入」不需要开多个实例。
 
+## 连接状态与故障处理
+
+隧道是长连接，界面需要如实反映「在等」「连上了」「断了」三种状态。这三个信号都在 `P2PTunnel` /
+`AutoLink` 上：
+
+```csharp
+// 房主：StartHostAsync 返回时只是「在监听」，链路还不存在。
+// 只有这条事件触发，才代表对方通过了身份验证、真的可用。
+host.PeerConnected += address => Console.WriteLine($"设备已接入：{address}");
+Console.WriteLine(host.PeerCount);      // 当前接入几台；中枢接多设备时按它显示
+
+// 两条链路都可能断：心跳连续 3 次没回音，或房主侧 60 秒没收到任何数据
+host.LinkLost += reason => Console.WriteLine($"断开：{reason}");
+
+// 只是某个服务的本地代理端口坏了，整条链路仍然正常
+join.ProxyStopped += (service, reason) =>
+    Console.WriteLine($"{(service.Length == 0 ? "默认服务" : service)} 不可用：{reason}");
+```
+
+几个刻意的行为：
+
+| 行为 | 为什么 |
+|---|---|
+| `LinkLost` 触发时会**真的关掉那条连接** | 只报不关的话，连接会一直占着资源；用户重连后新旧两条并存，从外面看都像「已连接」 |
+| 握手有 10 秒时限（`HandshakeTimeout`，可调） | 房主是被连入的一方，扫描器能连上来却一句话不说。没有时限，每条这种连接会永久占一条流和一个 Task |
+| 监听连续失败 5 次就停手并报 `LinkLost`，中间带退避 | 否则监听器永久失效时会 100% CPU 空转，而且表面上一切正常 |
+| 代理端口 accept 失败时先关端口再报 `ProxyStopped` | 端口留着监听却没人接，客户端会一直挂着，最像「对端没开服务」 |
+| 客户端只关写端（半关闭）时，反方向仍能继续传完 | `CopyToAsync` 不会替你把「读完了」传出去，必须补 `CompleteWrites` / `shutdown(Send)`，否则对端永远等不到结束 |
+| `Stop()` 不在调用线程上等网络收尾 | 从 UI 线程调时原先会卡近 0.6 秒；而且等待超时后对象还会泄漏 |
+
 ## 局域网零配置发现
 
 同一网段内不需要任何配置，也不需要人工传握手码：
@@ -289,3 +319,6 @@ dotnet pack src/Pumice.P2P/Pumice.P2P.csproj -c Release -o artifacts
 - 打洞不保证成功：对称 NAT、企业防火墙、部分运营商 CGNAT 下需要中继，本库不提供中继
 - 握手码 10 分钟过期，属有意设计（缩短旧码可用窗口）
 - 隧道会关掉 QUIC 空闲超时以外的保活判定，长时间静默后可能需要重连
+- 房主侧不会「等不到对方就放弃」：`StartHostAsync` / `AutoLinker.EstablishAsync`（Host 角色）
+  返回时链路还没建立，要由调用方按自己的策略决定等多久（用 `PeerConnected` 计时即可）
+- 跨网段仍需人工握手码：局域网发现只在同一广播域内有效

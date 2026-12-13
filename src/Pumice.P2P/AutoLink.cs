@@ -60,6 +60,27 @@ public sealed class AutoLink : IDisposable
         remove => _tunnel.LinkLost -= value;
     }
 
+    /// <summary>
+    /// 房主侧：一台设备连上来了（参数是它的地址）。加入者侧不会触发。
+    /// <see cref="AutoLinker.EstablishAsync"/> 对房主是「开始等」就返回的，
+    /// 界面要靠这个事件才能从「等待连接」切到「已连接」。
+    /// </summary>
+    public event Action<string>? PeerConnected
+    {
+        add => _tunnel.PeerConnected += value;
+        remove => _tunnel.PeerConnected -= value;
+    }
+
+    /// <summary>某个本地代理端口停止工作（服务名，原因）。整条链路仍然正常。</summary>
+    public event Action<string, string>? ProxyStopped
+    {
+        add => _tunnel.ProxyStopped += value;
+        remove => _tunnel.ProxyStopped -= value;
+    }
+
+    /// <summary>当前连着的设备数；房主侧是多台，加入者侧是 0 或 1。</summary>
+    public int PeerCount => _tunnel.PeerCount;
+
     public void Dispose() => _tunnel.Dispose();
 }
 

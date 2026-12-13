@@ -58,6 +58,12 @@ public sealed class LanDiscovery : IAsyncDisposable
     public const string DefaultServiceType = "_pumice-p2p._udp.local";
 
     /// <summary>
+    /// 同一台设备最多记几个候选地址。笔记本换 Wi-Fi、插网线、切 IPv6 隐私地址都会新增一个，
+    /// 留 8 个足够覆盖「同时在线的那几个网卡」，再多就是历史残留了。
+    /// </summary>
+    internal const int MaxEndPointsPerPeer = 8;
+
+    /// <summary>
     /// Android 上组播需要 <c>WifiManager.MulticastLock</c>，否则 WiFi 驱动会把组播包滤掉。
     /// 本库不引用 Android API，宿主在 <see cref="StartAsync"/> 前设置这个委托即可；
     /// 非 Android 平台留空。
@@ -331,13 +337,13 @@ public sealed class LanDiscovery : IAsyncDisposable
                     LastSeenUtc = DateTime.UtcNow
                 };
                 _peers[key] = state;
-                state.EndPoints.Add(endpoint);
+                state.AddEndpoint(endpoint);
                 snapshot = Snapshot(state);
             }
             else
             {
                 // 已知设备：只有出现新候选地址才值得再通知一次，否则每 10 秒一次响应会刷屏
-                if (state.EndPoints.Add(endpoint)) snapshot = Snapshot(state);
+                if (state.AddEndpoint(endpoint)) snapshot = Snapshot(state);
                 state.LastSeenUtc = DateTime.UtcNow;
             }
         }
@@ -426,7 +432,8 @@ public sealed class LanDiscovery : IAsyncDisposable
     {
         PublicKey = state.PublicKey,
         Nonce = state.Nonce,
-        Candidates = state.EndPoints.OrderBy(e => e.Address.ToString(), StringComparer.Ordinal).ToList(),
+        // 最近见到的排前面：自动建连按顺序逐个试，过期的地址排在前面就等于先白等几轮超时。
+        Candidates = Enumerable.Reverse(state.EndPoints).ToList(),
         DeviceName = state.DeviceName,
         AppVersion = state.AppVersion,
         Label = state.Label,
@@ -475,7 +482,25 @@ public sealed class LanDiscovery : IAsyncDisposable
         public string? Label { get; init; }
         public bool CanListen { get; init; }
         public bool CanConnect { get; init; }
-        public HashSet<IPEndPoint> EndPoints { get; } = new();
+        /// <summary>
+        /// 见过这个设备的地址，最近见到的排在最后。
+        /// 用有序列表而不是集合：一台设备会换地址（DHCP 续租、双网卡、IPv6 隐私地址），
+        /// 必须能分辨哪个是新的、哪个已经没用了。
+        /// </summary>
+        public List<IPEndPoint> EndPoints { get; } = new();
+
+        /// <summary>登记一个候选地址；是否是新地址。</summary>
+        public bool AddEndpoint(IPEndPoint endpoint)
+        {
+            if (EndPoints.Contains(endpoint)) return false;
+
+            EndPoints.Add(endpoint);
+
+            // 不设上限的话，长期运行的设备会把所有用过的地址一直留着：
+            // 自动建连是逐个试的，列表越长，成功要等的时间越离谱。
+            if (EndPoints.Count > MaxEndPointsPerPeer) EndPoints.RemoveAt(0);
+            return true;
+        }
         public DateTime LastSeenUtc { get; set; }
     }
 }

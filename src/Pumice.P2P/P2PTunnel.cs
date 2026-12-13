@@ -83,6 +83,19 @@ public sealed class P2PTunnel : IDisposable
     /// <summary>房主侧：多久没有一点动静就认为对方掉线了（心跳 15 秒一次，给到 60 秒容错）。</summary>
     public static readonly TimeSpan HostSilenceLimit = TimeSpan.FromSeconds(60);
 
+    /// <summary>
+    /// 应用层握手的整体时限。房主是被连入的一方，公网上任何扫描器都能连上来却一句话不说 ——
+    /// 没有这个超时，每条这种连接都会永久占住一条 QUIC 流和一个 Task，慢慢把中转能力吃干净。
+    /// 局域网内正常握手在毫秒级，10 秒纯属兜底。
+    /// </summary>
+    public static readonly TimeSpan DefaultHandshakeTimeout = TimeSpan.FromSeconds(10);
+
+    /// <summary>
+    /// 接受连接连续失败几次就认定监听器已经废了。
+    /// 低于这个次数可能是单次的瞬时错误（对端在建连中途消失），重试有意义。
+    /// </summary>
+    private const int AcceptFailuresBeforeGivingUp = 5;
+
     private readonly byte[] _sessionSecret = Array.Empty<byte>();
     private CancellationTokenSource? _cts;
     private QuicListener? _listener;
@@ -97,8 +110,26 @@ public sealed class P2PTunnel : IDisposable
     /// <summary>判定链路已断（参数是人话描述）。UI 应当提示可以重连，而不是继续显示「已连接」。</summary>
     public event Action<string>? LinkLost;
 
+    /// <summary>
+    /// 房主侧：某条连接通过身份验证、正式可用（参数是对端地址）。
+    /// 房主是被连入的一方，<see cref="StartHostAsync"/> 返回时链路其实还没建立 ——
+    /// 没有这个事件，UI 只能一直显示「等待连接」，连上了也看不出来。
+    /// </summary>
+    public event Action<string>? PeerConnected;
+
+    private int _peerCount;
+
+    /// <summary>房主侧当前通过验证的连接数；加入者侧恒为已连上时的 1 或未连时的 0。</summary>
+    public int PeerCount => Volatile.Read(ref _peerCount);
+
     /// <summary>最后一次在这条链路上看到动静的时间（UTC）。中枢接多台设备时取最近的那一次。</summary>
     public DateTime LastActivityUtc => new(Interlocked.Read(ref _lastActivityTicks), DateTimeKind.Utc);
+
+    /// <summary>
+    /// 握手时限。默认 <see cref="DefaultHandshakeTimeout"/>；只在建立隧道前调整（测试会调短）。
+    /// 超过它就断开那条连接 —— 宁可错杀一个慢半拍的连入方，也不能让不说话的连接无限堆积。
+    /// </summary>
+    public TimeSpan HandshakeTimeout { get; set; } = DefaultHandshakeTimeout;
 
     /// <summary>
     /// 当前平台能否以**房主**身份启动 QUIC 监听（被对方连入）。
@@ -208,20 +239,24 @@ public sealed class P2PTunnel : IDisposable
         };
 
         _connection = await QuicConnection.ConnectAsync(options, _cts.Token).ConfigureAwait(false);
+        var connection = _connection;
 
-        // 第一条流是控制流：互相出题，证明自己持有对方公钥对应的私钥
-        await using var control = await _connection.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, _cts.Token)
-                                                    .ConfigureAwait(false);
-        if (!await HandshakeAsClientAsync(control, _cts.Token).ConfigureAwait(false))
+        // 第一条流是控制流：互相出题，证明自己持有对方公钥对应的私钥。
+        // 同样要设时限：连上了却不给流、或握手中途不吭声，都会让调用方永远等在这里。
+        await using var control = await WithTimeoutAsync(HandshakeTimeout, _cts.Token,
+                t => connection.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, t))
+            .ConfigureAwait(false);
+        if (!await WithTimeoutAsync(HandshakeTimeout, _cts.Token, t => HandshakeAsClientAsync(control, t))
+                .ConfigureAwait(false))
             throw new InvalidOperationException("对方没通过身份验证（会话密钥不一致）");
 
         var proxy = BindProxy(preferredProxyPort, out var port);
         AddProxy(proxy);
-        _ = Task.Run(() => ProxyLoopAsync(proxy, _connection, _cts.Token, service: null), _cts.Token);
+        _ = Task.Run(() => ProxyLoopAsync(proxy, connection, _cts.Token, service: null), _cts.Token);
 
         // 心跳由加入者发：它持有那条 QUIC 连接，也只有它在持续观察对端。
         // 不是为了「显得在线」——NAT 的映射一段时间没流量就被回收，洞没了隧道也就断了。
-        _ = Task.Run(() => KeepAliveLoopAsync(_connection, _cts.Token), _cts.Token);
+        _ = Task.Run(() => KeepAliveLoopAsync(connection, _cts.Token), _cts.Token);
         return port;
     }
 
@@ -297,18 +332,39 @@ public sealed class P2PTunnel : IDisposable
 
     public void Stop()
     {
+        // 必须先取消：accept / proxy / 心跳 / 看门狗全靠它退出。
+        // 不先取消就去释放下面的对象，只会让那些循环在已释放对象上继续跑一轮。
         try { _cts?.Cancel(); } catch { /* 取消本身不会失败 */ }
+
         lock (_proxies)
         {
             foreach (var p in _proxies) { try { p.Stop(); } catch { } }
             _proxies.Clear();
         }
-        try { _listener?.DisposeAsync().AsTask().Wait(TimeSpan.FromMilliseconds(300)); } catch { }
-        try { _connection?.CloseAsync(0).AsTask().Wait(TimeSpan.FromMilliseconds(300)); } catch { }
-        _listener = null;
-        _connection = null;
+
+        // 这里原本是 DisposeAsync().AsTask().Wait(300ms)，两处都有问题：
+        // 1) 从 UI 线程调用会同步阻塞近 0.6 秒；
+        // 2) 一旦等超时，字段被置 null 后对象就再没人释放了 —— 这才是真正的泄漏。
+        // DisposeAsync / CloseAsync 自身就会让进行中的操作失败，不需要等它完成。
+        if (_listener is { } listener)
+        {
+            _listener = null;
+            _ = listener.DisposeAsync().AsTask();
+        }
+        if (_connection is { } connection)
+        {
+            _connection = null;
+            _ = CloseQuietlyAsync(connection);
+        }
+
         _cts?.Dispose();
         _cts = null;
+    }
+
+    private static async Task CloseQuietlyAsync(QuicConnection connection)
+    {
+        try { await connection.CloseAsync(0).ConfigureAwait(false); } catch { }
+        try { await connection.DisposeAsync().ConfigureAwait(false); } catch { }
     }
 
     public void Dispose()
@@ -322,12 +378,33 @@ public sealed class P2PTunnel : IDisposable
 
     private async Task AcceptLoopAsync(int targetPort, IReadOnlyDictionary<string, int>? services, CancellationToken ct)
     {
+        var failures = 0;
+
         while (!ct.IsCancellationRequested && _listener is not null)
         {
             QuicConnection connection;
-            try { connection = await _listener.AcceptConnectionAsync(ct).ConfigureAwait(false); }
+            try
+            {
+                connection = await _listener.AcceptConnectionAsync(ct).ConfigureAwait(false);
+                failures = 0;       // 成功一次就清零：历史上的零星失败不该累积成「放弃」
+            }
             catch (OperationCanceledException) { return; }
-            catch { if (ct.IsCancellationRequested) return; continue; }
+            catch (Exception ex)
+            {
+                if (ct.IsCancellationRequested) return;
+
+                // 不能只 continue：监听器一旦进入永久失败状态（底层 socket 被关、MsQuic 内部错误），
+                // 立刻重试就是 100% CPU 空转，而且表面上一切正常 —— 没有任何日志能说明它在空转。
+                if (++failures >= AcceptFailuresBeforeGivingUp)
+                {
+                    ReportLinkLost($"监听连续失败 {failures} 次，已停止接受新连接：{ex.Message}");
+                    return;
+                }
+
+                try { await Task.Delay(TimeSpan.FromMilliseconds(200 * failures), ct).ConfigureAwait(false); }
+                catch (OperationCanceledException) { return; }
+                continue;
+            }
 
             _ = Task.Run(async () =>
             {
@@ -356,6 +433,11 @@ public sealed class P2PTunnel : IDisposable
         void ReportLost(string reason)
         {
             if (Interlocked.Exchange(ref linkLostRaised, 1) != 0) return;
+
+            // 报了「断了」就必须真把它关掉。只报不关的话，这条连接会一直挂着占住一条
+            // QUIC 连接和几个 Task，而用户重连时还会与新连接并存 —— 表面上两个都「正常」。
+            _ = connection.CloseAsync(0).AsTask();
+
             LinkLost?.Invoke(reason);
         }
 
@@ -365,66 +447,117 @@ public sealed class P2PTunnel : IDisposable
                 () => new DateTime(Interlocked.Read(ref lastActivityTicks), DateTimeKind.Utc),
                 ReportLost, ct), ct);
 
-            await using var control = await connection.AcceptInboundStreamAsync(ct).ConfigureAwait(false);
-            if (!await HandshakeAsHostAsync(control, ct).ConfigureAwait(false))
+            // 接受控制流与握手这两步都必须有独立时限。房主是被连入的一方，
+            // 任何扫描器都能连上来却一句话不说 —— 没有时限的话，每条这种连接会永久占住
+            // 一条 QUIC 流和一个 Task，房主接得越多、可用资源越少，且毫无迹象。
+            QuicStream control;
+            try
             {
-                try { await control.WriteAsync(new[] { RoleReject }, ct).ConfigureAwait(false); } catch { }
+                control = await WithTimeoutAsync(HandshakeTimeout, ct,
+                    t => connection.AcceptInboundStreamAsync(t)).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                ReportLost($"连入方 {(int)HandshakeTimeout.TotalSeconds} 秒都没打开控制流，已断开");
                 return;
             }
+            catch (OperationCanceledException) { return; }
 
-            while (!ct.IsCancellationRequested)
+            await using (control)
             {
-                QuicStream stream;
-                try { stream = await connection.AcceptInboundStreamAsync(ct).ConfigureAwait(false); }
-                catch { return; }
-
-                _ = Task.Run(async () =>
+                bool verified;
+                try
                 {
-                    try
+                    verified = await WithTimeoutAsync(HandshakeTimeout, ct,
+                        t => HandshakeAsHostAsync(control, t)).ConfigureAwait(false);
+                }
+                catch (TimeoutException)
+                {
+                    ReportLost($"连入方 {(int)HandshakeTimeout.TotalSeconds} 秒内没完成身份验证，已断开");
+                    return;
+                }
+                catch (OperationCanceledException) { return; }
+
+                if (!verified)
+                {
+                    try { await control.WriteAsync(new[] { RoleReject }, ct).ConfigureAwait(false); } catch { }
+                    return;
+                }
+            }
+
+            // 握手通过，这条连接自此刻起可用
+            Interlocked.Increment(ref _peerCount);
+            try { PeerConnected?.Invoke(connection.RemoteEndPoint?.ToString() ?? ""); } catch { }
+
+            try
+            {
+                while (!ct.IsCancellationRequested)
+                {
+                    QuicStream stream;
+                    try { stream = await connection.AcceptInboundStreamAsync(ct).ConfigureAwait(false); }
+                    catch { return; }
+
+                    _ = Task.Run(async () =>
                     {
-                        await using (stream)
+                        try
                         {
-                            // 每条流的第一个字节说明这条流是干嘛的：心跳就地答一句就关，
-                            // 带服务名的查表决定连本地哪个端口，其余的走默认端口
-                            // （这个字节不转发，是隧道自己的开销）。
-                            var kind = await ReadExactlyAsync(stream, 1, ct).ConfigureAwait(false);
-                            if (kind.Length != 1) return;
-
-                            if (kind[0] == ChanPing)
+                            await using (stream)
                             {
-                                Touch();
-                                await stream.WriteAsync(new[] { Pong }, ct).ConfigureAwait(false);
-                                await stream.FlushAsync(ct).ConfigureAwait(false);
-                                return;
-                            }
+                                // 每条流的第一个字节说明这条流是干嘛的：心跳就地答一句就关，
+                                // 带服务名的查表决定连本地哪个端口，其余的走默认端口
+                                // （这个字节不转发，是隧道自己的开销）。
+                                var kind = await ReadExactlyAsync(stream, 1, ct).ConfigureAwait(false);
+                                if (kind.Length != 1) return;
 
-                            var port = targetPort;
-                            if (kind[0] == ChanRoute)
-                            {
-                                var service = await ReadServiceNameAsync(stream, ct).ConfigureAwait(false);
-                                if (service is null) return;
-
-                                if (services is null || !services.TryGetValue(service, out port))
+                                if (kind[0] == ChanPing)
                                 {
-                                    // 未登记的服务名：明确中止，别让对端在一条永远不会通的流上等超时。
-                                    stream.Abort(QuicAbortDirection.Both, RouteNoSuchService);
+                                    Touch();
+                                    await stream.WriteAsync(new[] { Pong }, ct).ConfigureAwait(false);
+                                    await stream.FlushAsync(ct).ConfigureAwait(false);
                                     return;
                                 }
-                            }
 
-                            using var tcp = new TcpClient();
-                            await tcp.ConnectAsync(IPAddress.Loopback, port, ct).ConfigureAwait(false);
-                            Touch();
-                            await PumpAsync(stream, tcp.GetStream(), ct).ConfigureAwait(false);
+                                var port = targetPort;
+                                if (kind[0] == ChanRoute)
+                                {
+                                    var service = await ReadServiceNameAsync(stream, ct).ConfigureAwait(false);
+                                    if (service is null) return;
+
+                                    if (services is null || !services.TryGetValue(service, out port))
+                                    {
+                                        // 未登记的服务名：明确中止，别让对端在一条永远不会通的流上等超时。
+                                        stream.Abort(QuicAbortDirection.Both, RouteNoSuchService);
+                                        return;
+                                    }
+                                }
+
+                                using var tcp = new TcpClient();
+                                await tcp.ConnectAsync(IPAddress.Loopback, port, ct).ConfigureAwait(false);
+                                Touch();
+                                await PumpAsync(stream, tcp.GetStream(), ct).ConfigureAwait(false);
+                            }
                         }
-                    }
-                    catch { /* 对端断开、本机 MC 没开，都是正常的结束方式 */ }
-                }, ct);
+                        catch { /* 对端断开、本机 MC 没开，都是正常的结束方式 */ }
+                    }, ct);
+                }
+            }
+            finally
+            {
+                // 无论正常退出还是异常，这条连接都不再可用，计数必须还原
+                Interlocked.Decrement(ref _peerCount);
             }
         }
     }
 
     // ===== 加入者端循环 =====
+
+    /// <summary>
+    /// 某个本地代理端口停止工作（不是整条链路断了）。
+    /// 参数是（服务名，原因）；服务名为空串表示默认服务。
+    /// 中枢同时挂着多个服务时，一个服务不可用不该被报成「链路断了」——那会让用户去查网络，
+    /// 而真正的问题在那一端没开。
+    /// </summary>
+    public event Action<string, string>? ProxyStopped;
 
     private async Task ProxyLoopAsync(TcpListener proxy, QuicConnection connection, CancellationToken ct, string? service)
     {
@@ -432,8 +565,24 @@ public sealed class P2PTunnel : IDisposable
         while (!ct.IsCancellationRequested)
         {
             TcpClient tcp;
-            try { tcp = await proxy.AcceptTcpClientAsync(ct).ConfigureAwait(false); }
-            catch { return; }
+            try
+            {
+                tcp = await proxy.AcceptTcpClientAsync(ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) { return; }
+            catch (ObjectDisposedException) { return; }     // Stop() 里已经关掉，属正常收尾
+            catch (Exception ex)
+            {
+                if (ct.IsCancellationRequested) return;
+
+                // accept 失败之后端口仍是监听状态，但已经没人接了 —— 客户端连上会一直悬挂，
+                // 用户看到端口通、却永远等不到响应，最像「对端服务端没开」。
+                // 宁可把端口关掉让连接立刻被拒，也不要留一个看起来正常的空壳。
+                var port = (proxy.LocalEndpoint as IPEndPoint)?.Port;
+                try { proxy.Stop(); } catch { }
+                ProxyStopped?.Invoke(service ?? "", $"本地代理端口 {port} 已停止工作：{ex.Message}");
+                return;
+            }
 
             _ = Task.Run(async () =>
             {
@@ -538,16 +687,76 @@ public sealed class P2PTunnel : IDisposable
     {
         // 同一条链路只报一次：心跳超时和看门狗可能同时到，弹两次提示只会让人困惑
         if (Interlocked.Exchange(ref _linkLostRaised, 1) != 0) return;
+
+        // 报「断了」的同时真把它关掉，否则连接对象会一直挂着，调用方若随即重连，
+        // 新旧两条连接并存 —— 从外面看都像「已连接」，实际只有一条能用。
+        if (_connection is { } connection) _ = connection.CloseAsync(0).AsTask();
+
         LinkLost?.Invoke(reason);
     }
 
     // ===== 转发 =====
 
+    /// <summary>
+    /// 双向搬运。两个方向的生命周期并不对等：一端只关写端（TCP 半关闭）时，
+    /// 另一个方向仍有数据要送，必须让它送完；但一端**出错**时不能放任另一个方向傻等，
+    /// 否则那条 Task 没人回收，而且调用方会在半死状态下一直挂着。
+    /// </summary>
     private static async Task PumpAsync(Stream a, Stream b, CancellationToken ct)
     {
-        var ab = a.CopyToAsync(b, 81920, ct);
-        var ba = b.CopyToAsync(a, 81920, ct);
-        await Task.WhenAll(ab, ba).ConfigureAwait(false);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var ab = PumpOneWayAsync(a, b, linked.Token);
+        var ba = PumpOneWayAsync(b, a, linked.Token);
+
+        var first = await Task.WhenAny(ab, ba).ConfigureAwait(false);
+        if (first.IsFaulted) linked.Cancel();        // 只有出错才掐断另一方向
+
+        try
+        {
+            await Task.WhenAll(ab, ba).ConfigureAwait(false);
+        }
+        catch
+        {
+            // 优先报第一个出错的方向：另一个方向多半是被联动取消的，
+            // 它的异常与真正的原因无关，混进日志只会误导排查。
+            if (first.IsFaulted) await first.ConfigureAwait(false);
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// 单向搬运，并在正常读完时**把「读完了」转达给对端**。
+    /// <para>
+    /// <c>CopyToAsync</c> 读到 EOF 后只是安静地返回，既不会给 <see cref="QuicStream"/> 发 FIN，
+    /// 也不会 shutdown TCP 的写端 —— 于是对端永远看不到结束，只能一直等到超时。
+    /// 客户端关掉写端却继续等响应（HTTP 的经典用法）时会卡在这里，现象是「响应永远不来」。
+    /// </para>
+    /// </summary>
+    private static async Task PumpOneWayAsync(Stream source, Stream destination, CancellationToken ct)
+    {
+        await source.CopyToAsync(destination, 81920, ct).ConfigureAwait(false);
+        SignalEndOfWrite(destination);
+    }
+
+    private static void SignalEndOfWrite(Stream destination)
+    {
+        try
+        {
+            switch (destination)
+            {
+                case QuicStream quic:
+                    quic.CompleteWrites();
+                    break;
+
+                case NetworkStream net:
+                    net.Socket.Shutdown(SocketShutdown.Send);
+                    break;
+            }
+        }
+        catch
+        {
+            // 对端已经先走了，这个 FIN 送不出去无所谓，不影响本次传输的结论。
+        }
     }
 
     /// <summary>
@@ -627,6 +836,40 @@ public sealed class P2PTunnel : IDisposable
     private static bool Verify(byte[] expected, byte[] actual)
         => P2PIdentity.Verify(expected, actual);
 
+    /// <summary>
+    /// 给某一阶段套独立时限。用链接 CTS 而不是直接传原 ct：超时只应中止这一段，
+    /// 不该连带把整条隧道取消掉 —— 否则房主每拒掉一个不发话的连入方，自己就死一次。
+    /// </summary>
+    private static async Task<T> WithTimeoutAsync<T>(TimeSpan limit, CancellationToken ct,
+                                                     Func<CancellationToken, ValueTask<T>> body)
+    {
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        cts.CancelAfter(limit);
+        try
+        {
+            return await body(cts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            throw new TimeoutException($"超过 {limit.TotalSeconds:0.#} 秒没有完成");
+        }
+    }
+
+    private static async Task<T> WithTimeoutAsync<T>(TimeSpan limit, CancellationToken ct,
+                                                     Func<CancellationToken, Task<T>> body)
+    {
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        cts.CancelAfter(limit);
+        try
+        {
+            return await body(cts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            throw new TimeoutException($"超过 {limit.TotalSeconds:0.#} 秒没有完成");
+        }
+    }
+
     private static async Task<byte[]> ReadExactlyAsync(Stream stream, int count, CancellationToken ct)
     {
         var buffer = new byte[count];
@@ -669,8 +912,10 @@ public sealed class P2PTunnel : IDisposable
         using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
         var request = new CertificateRequest("CN=chert-p2p", key, HashAlgorithmName.SHA256);
         using var cert = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-5), DateTimeOffset.UtcNow.AddHours(6));
-        // 过一遍 PFX：QUIC 需要「带私钥且可导出」的证书实例，CreateSelfSigned 的返回值常常拿不到 ECDsa 私钥句柄
-        return new X509Certificate2(cert.Export(X509ContentType.Pfx), (string?)null, X509KeyStorageFlags.Exportable);
+        // 过一遍 PFX：QUIC 需要「带私钥且可导出」的证书实例，CreateSelfSigned 的返回值常常拿不到 ECDsa 私钥句柄。
+        // 用 X509CertificateLoader 而不是 X509Certificate2(byte[]) —— 后者在 .NET 9 起已标记过时（SYSLIB0057）。
+        return X509CertificateLoader.LoadPkcs12(
+            cert.Export(X509ContentType.Pfx), password: null, X509KeyStorageFlags.Exportable);
     }
 
     private void EnsureFresh()
