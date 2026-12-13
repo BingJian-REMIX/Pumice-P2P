@@ -15,12 +15,15 @@
 
     <Version>0.1.0</Version>
     <PackageId>Pumice.P2P</PackageId>
+    <Authors>RLRS Studio</Authors>
     <AssemblyName>Pumice.P2P</AssemblyName>
     <RootNamespace>Pumice.P2P</RootNamespace>
     <Description>UDP 打洞 + QUIC 隧道：STUN 探测、NAT 行为识别、候选地址交换与端到端加密的 TCP 代理</Description>
     <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
-    <RepositoryUrl>https://github.com/RLRS-Studio/Pumice-P2P</RepositoryUrl>
+    <!-- RLRS-Studio 是 CNB 的组织名，GitHub 上在 BingJian-REMIX 名下，别写串 -->
+    <RepositoryUrl>https://github.com/BingJian-REMIX/Pumice-P2P</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
+    <PackageProjectUrl>https://github.com/BingJian-REMIX/Pumice-P2P</PackageProjectUrl>
     <IsPackable>true</IsPackable>
 
     <PackageTags>p2p;nat;stun;udp;hole-punching;quic;tunnel</PackageTags>
