@@ -16,6 +16,8 @@ UDP 打洞 + QUIC 隧道。让两台处在不同 NAT 后面的机器，在不改
 | `P2POffer`              | 握手码：把候选地址 + 临时公钥 + nonce 编成一段可复制/可扫码的短字符串                   |
 | `P2PIdentity`           | X25519 临时身份、HKDF 会话密钥派生、HMAC 挑战应答（防中间人拿公钥冒充）                |
 | `P2PTunnel`             | QUIC 隧道：本地开一个 TCP 代理口，把连接复用进一条 QUIC 连接，对端再拆成到目标端口的连接        |
+| `LanDiscovery`          | 局域网零配置发现：mDNS 广播公钥与 nonce，同网段内自动找到对端                        |
+| `AutoLinker`            | 把发现结果直接接成隧道：派生密钥、按双方能力协商角色、建连                                |
 
 ## 连接流程
 
@@ -110,6 +112,60 @@ int chertPort = join.AddServiceProxy("chert");   // 同上，各自独立的一�
 
 一个隧道实例可以接多台设备（`AcceptLoopAsync` 是循环，每条连接独立服务、独立判超时），
 所以「一台机器当中枢、多个客户端接入」不需要开多个实例。
+
+## 局域网零配置发现
+
+同一网段内不需要任何配置，也不需要人工传握手码：
+
+```csharp
+await using var discovery = LanDiscovery.Start(new LanDiscoveryOptions
+{
+    Identity = identity,
+    Port = 47810,                 // 必须与打洞 / 隧道端口一致，对端据此推导候选地址
+    DeviceName = "书房的电脑",
+    AppVersion = "2.7.0"
+});
+
+// 发现即建连：角色由双方能力协商，不假定「谁主动谁就是加入者」
+foreach (var peer in discovery.Peers)
+{
+    using var link = await AutoLinker.EstablishAsync(identity, peer, discovery.MyNonce, new AutoLinkOptions
+    {
+        LocalPort = 47810,
+        TargetPort = 25565,
+        Services = new Dictionary<string, int> { ["mc"] = 25565, ["brain"] = 8920 }
+    });
+
+    if (!link.IsHost)
+    {
+        // link.ProxyPort 就是本机可用的代理端口，连它即等于连对端
+    }
+}
+```
+
+底层用 mDNS（服务名 `_pumice-p2p._udp.local`），只用到 PTR / SRV / TXT 三类记录，
+既不自带 mDNS 服务、也不引入任何 NuGet 依赖。
+
+**身份与密钥**：公钥与 nonce 通过 TXT 记录广播，拿到 `DiscoveredPeer` 就能直接派生会话密钥。
+`salt = offerNonce ‖ answerNonce` 是顺序敏感的，双方按**公钥 `u` 的字节序**统一顺序 ——
+与谁先发起、谁当房主都无关，因此自动发现与人工贴码算出的密钥完全一致
+（`DiscoveryHandshakeTests` 专门钉住这一点，否则会出现「扫码能连、自动发现连不上」）。
+
+**角色协商**（`AutoLinker.DecideRole`）：能发起连接的一方去连，不能发起的一方监听；
+两端都能发起时按公钥序决定。这条规则保证含 Android 的链路一定能建立 ——
+Android 永远是被安排监听的那一侧，正好是它唯一可用的方向。
+
+**平台注意事项**
+
+- **Android**：组播需要 `WifiManager.MulticastLock`，否则 WiFi 驱动会把组播包滤掉。
+  库不引用 Android API，宿主通过 `LanDiscovery.MulticastLockFactory` 注入。
+- **5353 被占用**：系统 mDNS 服务（Windows DNS Client、macOS mDNSResponder）常占着它。
+  允许复用时照常工作；不允许时自动降级为「只能发现别人、别人发现不了本机」
+  （查询改带 QU 位请对方单播回应），而不是直接失败。
+- **Android 17 起**还需本地网络权限，否则组播直接不可用。
+
+**跨网段仍然需要 rendezvous**：发现只在同一广播域内有效。手机在移动网络、
+或公司与家里跨网时，必须有一个公网服务替双方交换候选地址 —— 这一层尚未实现。
 
 ## 线协议
 
