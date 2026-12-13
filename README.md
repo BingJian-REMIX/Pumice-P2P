@@ -1,0 +1,119 @@
+# Pumice-P2P
+
+UDP 打洞 + QUIC 隧道。让两台处在不同 NAT 后面的机器，在不改路由器、不租公网服务器的前提下，
+把一条 TCP 连接接起来。为 Minecraft 局域网联机而写，但只依赖 BCL，可嵌进任何 .NET 程序。
+
+> 名字取自浮石：轻、多孔、能浮起来 —— 和打洞一样，靠的全是缝。
+
+## 能力
+
+| 组件 | 作用 |
+|---|---|
+| `StunClient` | STUN 绑定请求与响应解析，多服务器轮询，取回自己做 NAT 后的公网映射地址 |
+| `NatProbe` | 用两台 STUN 服务器对比，判定 NAT 映射行为（端点无关 / 地址相关 / 端口相关），给出「能不能打通」的判断 |
+| `P2PCandidateCollector` | 收集候选地址：内网 IPv4、公网 IPv6、UPnP 映射、STUN 公网映射，按可达性排序 |
+| `UdpPuncher` | 双向并发打洞，周期性发签名探测包，看到对端即固化地址 |
+| `P2POffer` | 握手码：把候选地址 + 临时公钥 + nonce 编成一段可复制/可扫码的短字符串 |
+| `P2PIdentity` | X25519 临时身份、HKDF 会话密钥派生、HMAC 挑战应答（防中间人拿公钥冒充） |
+| `P2PTunnel` | QUIC 隧道：本地开一个 TCP 代理口，把连接复用进一条 QUIC 连接，对端再拆成到目标端口的连接 |
+
+## 连接流程
+
+```
+房主                                     加入者
+  │ 收集候选 + 生成密钥                       │
+  ├── 握手码（offer）──────── 微信/QQ ──────▶│ 解出候选与公钥
+  │                                          │ 收集候选 + 生成密钥
+  │◀───────── 握手码（answer）───────────────┤
+  ├── 双方同时向对方候选地址打洞 ────────────┤
+  │                                          │
+  └──────── QUIC 握手 + HMAC 挑战应答 ───────┘
+                    │
+        本地回环 TCP 代理 ◀─▶ QUIC ◀─▶ 对端目标端口
+```
+
+双方各自生成一条握手码互换即可，不需要服务器参与，也不需要账号。
+
+## 用法
+
+```csharp
+// 1. 生成临时身份
+using var identity = P2PIdentity.TryCreate()
+    ?? throw new InvalidOperationException(P2PIdentity.UnsupportedReason);
+
+// 2. 收集自己的候选地址（内网 / IPv6 / UPnP / STUN）
+var candidates = await P2PCandidateCollector.CollectAsync(localPort: 47810);
+
+// 3. 打包成握手码交给对方
+var offer = new P2POffer
+{
+    Kind = P2POfferKind.Offer,
+    ExpiresAt = DateTimeOffset.UtcNow.Add(P2POffer.Ttl).ToUnixTimeSeconds(),
+    Nonce = P2PIdentity.NewNonce(),
+    PublicKey = identity.PublicKey,
+    Candidates = candidates.Candidates.Select(c => c.Uri).ToList(),
+    DeviceName = Environment.MachineName,
+    TargetPort = 25565
+};
+string code = offer.Encode();        // 形如 CHERT2:.....
+
+// 4. 收到对方握手码后解析
+if (!P2POffer.TryDecode(peerCode, out var peer, out var error))
+    throw new InvalidOperationException(error);
+
+// 5. 打洞
+using var puncher = new UdpPuncher();
+puncher.Start(localPort: 47810,
+              remoteCandidates: peer.Candidates.Select(P2PCandidate.TryParse).OfType<IPEndPoint>().ToList(),
+              nonce: peer.Nonce,
+              myPublicKey: identity.PublicKey);
+
+// 6. 建隧道；房主监听，加入者连接
+var secret = identity.DeriveSessionSecret(peer.PublicKey, peer.Nonce, myNonce);
+using var tunnel = new P2PTunnel(secret);
+await tunnel.StartHostAsync(localUdpPort: 47810, targetPort: 25565);   // 房主
+int proxyPort = await tunnel.ConnectAsync(47810, peerEndPoint, preferredProxyPort: 25565);  // 加入者
+// 之后把游戏客户端连到 127.0.0.1:proxyPort
+```
+
+## 线协议
+
+| 项 | 值 | 说明 |
+|---|---|---|
+| 握手码前缀 | `CHERT2:` | 沿用自原项目，改了会与旧客户端互不识别 |
+| 握手码编码 | tag-length-value → Deflate → Base64URL + 6 位检错码 | 3 个候选地址时约 150–230 字符，可塞进二维码 |
+| 打洞包魔数 | `CHP1` | 首包带 nonce 与公钥哈希，便于对端确认身份 |
+| QUIC ALPN | `chert-p2p` | 同上，属线协议标识 |
+| 密钥派生上下文 | `chert-p2p` / `chert-p2p-auth` | HKDF info 与 HMAC 标签 |
+
+这些字符串是**线协议的一部分**，不是品牌残留：改动其中任何一个，都会让新旧版本无法互通。
+若要另立协议，请整体换名并提升 `P2POffer.CurrentVersion`。
+
+## 平台要求
+
+- .NET 10（`System.Net.Quic` 自 .NET 7 起随运行时提供，无 NuGet 依赖）
+- Windows 10 1809+ 或 11，自带 QUIC 支持
+- Linux 需系统安装 `libmsquic`；macOS 暂不支持 QUIC，`P2PTunnel.IsSupported` 为 false
+- 需要能向外发 UDP；对称 NAT 下打洞成功率显著下降（`NatProbeResult.LikelyPunchable` 可提前判断）
+
+## 构建与测试
+
+```bash
+dotnet build Pumice.P2P.slnx -c Release
+dotnet test  Pumice.P2P.slnx
+```
+
+单测覆盖三块不需要第二台机器就能验的部分：握手码编解码与篡改检测、身份派生与挑战应答、
+STUN 报文构造与解析、打洞包构造。真正跨 NAT 的连通性只能双机实测。
+
+## 与 Chert 启动器的关系
+
+本库从 Chert 启动器（WPF 版）的 `src/Chert.Core/Lan/P2P/` 抽出，行为等价，命名空间由
+`Chert.Core.Lan.P2P` 改为 `Pumice.P2P`。Chert 以并列目录的 `ProjectReference` 引用本仓库，
+只有一份实现。局域网发现、邀请码、存档分享等 Minecraft 联机业务仍留在 Chert，不在本库范围内。
+
+## 已知限制
+
+- 打洞不保证成功：对称 NAT、企业防火墙、部分运营商 CGNAT 下需要中继，本库不提供中继
+- 握手码 10 分钟过期，属有意设计（缩短旧码可用窗口）
+- 隧道会关掉 QUIC 空闲超时以外的保活判定，长时间静默后可能需要重连

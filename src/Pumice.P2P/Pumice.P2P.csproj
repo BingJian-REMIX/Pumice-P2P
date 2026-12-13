@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+
+    <Version>0.1.0</Version>
+    <PackageId>Pumice.P2P</PackageId>
+    <AssemblyName>Pumice.P2P</AssemblyName>
+    <RootNamespace>Pumice.P2P</RootNamespace>
+    <Description>UDP 打洞 + QUIC 隧道：STUN 探测、NAT 行为识别、候选地址交换与端到端加密的 TCP 代理</Description>
+    <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
+    <RepositoryUrl>https://github.com/RLRS-Studio/Pumice-P2P</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <IsPackable>true</IsPackable>
+  </PropertyGroup>
+
+  <!--
+    只用 BCL：System.Net.Quic 自 .NET 7 起随运行时提供，
+    不需要任何 NuGet 依赖。Linux 上需要系统安装 libmsquic。
+  -->
+
+</Project>

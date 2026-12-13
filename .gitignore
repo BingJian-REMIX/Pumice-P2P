@@ -1,0 +1,25 @@
+# .NET
+bin/
+obj/
+*.user
+*.suo
+*.vs/
+
+# 本地构建产物
+artifacts/
+*.nupkg
+*.snupkg
+
+# 测试与覆盖率
+TestResults/
+coverage*.xml
+coverage*.json
+
+# IDE
+.idea/
+.vscode/
+*.swp
+
+# OS
+.DS_Store
+Thumbs.db
