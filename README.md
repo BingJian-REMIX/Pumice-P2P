@@ -145,7 +145,7 @@ int xferPort    = join.AddServiceProxy(RlrsServiceRoutes.ForTransfer(transferId)
 
 **链路能力位**：协议发现广播的 `link: { can_initiate_quic, can_host_quic }` 取自
 `PlatformSupport.QuicLink`（`CanInitiateQuic = QuicConnectSupported`、`CanHostQuic = QuicListenSupported`），
-调度器据此决定由哪一端发起 QUIC；Android 上为 `(false, true)`，两端都为 `false` 时只能走中继。
+调度器据此决定由哪一端发起 QUIC；Android 上为 `(false, true)`，两端都为 `false` 时无法建链（本库不提供中继，需由具备发起能力的一端接入）。
 
 **边界**：WebSocket + JSON 控制面（`/rlrs`）、`_rlrs._udp.local` + UDP 47624 能力广播、
 `auth.challenge/verify` 与 Lithic 令牌、`file.*` 状态机都属于 RLRS-Protocol 层，不在 Pumice 内实现 ——
@@ -232,8 +232,10 @@ Android 永远是被安排监听的那一侧，正好是它唯一可用的方向
   （查询改带 QU 位请对方单播回应），而不是直接失败。
 - **Android 17 起**还需本地网络权限，否则组播直接不可用。
 
-**跨网段仍然需要 rendezvous**：发现只在同一广播域内有效。手机在移动网络、
-或公司与家里跨网时，必须有一个公网服务替双方交换候选地址 —— 这一层尚未实现。
+**跨网段由用户自行分发握手码**：发现只在同一广播域内有效。手机在移动网络、
+或公司与家里跨网时，没有公网 rendezvous —— 跨网段不设 rendezvous/中继（已定，
+不做），由用户自行把房主握手码（`P2POffer` / `CHERT2:`）通过聊天软件、复制粘贴
+或二维码交给对方，双方互换后直接打洞。打洞失败即如实报错，不做中继兜底。
 
 ## 线协议
 
@@ -312,7 +314,7 @@ if (!PlatformSupport.QuicConnectSupported)
 **拓扑上的直接后果**：任何含 Android 的连接，都必须由非 Android 那一端发起。
 也就是说不能假定「谁先主动谁就是加入者」，而应在信令阶段交换
 `PlatformSupport.QuicConnectSupported`，由有能力的一端去连、受限的一端监听。
-两端都是 Android 时无解，只能走中继或等上游修复。
+两端都是 Android 时无解，需等上游修复或改由具备发起能力的一端接入（本库不提供中继）。
 
 Linux 装 `libmsquic`：
 
@@ -359,6 +361,6 @@ dotnet pack src/Pumice.P2P/Pumice.P2P.csproj -c Release -o artifacts
 - 隧道会关掉 QUIC 空闲超时以外的保活判定，长时间静默后可能需要重连
 - 房主侧不会「等不到对方就放弃」：`StartHostAsync` / `AutoLinker.EstablishAsync`（Host 角色）
   返回时链路还没建立，要由调用方按自己的策略决定等多久（用 `PeerConnected` 计时即可）
-- 跨网段仍需人工握手码：局域网发现只在同一广播域内有效
+- 跨网段只能人工互换握手码（用户自行分发）：局域网发现只在同一广播域内有效，本库不做 rendezvous/中继
 - `Stop()` 不等待网络收尾就返回（为了不卡调用线程），因此**紧接着用同一个 UDP 端口重新起监听
   可能撞上「端口被占用」**。要立刻重连的场合，`Stop()` 与 `StartHostAsync` 之间留约 300 毫秒
