@@ -59,11 +59,18 @@ public sealed class P2PTunnel : IDisposable
     /// </summary>
     private const byte ChanRoute = 3;
 
-    /// <summary>服务名的最大字节数（长度前缀只有 1 字节，留出上限防止读到大包）。</summary>
-    private const int MaxServiceNameBytes = 128;
+    /// <summary>
+    /// 服务名的最大字节数（长度前缀只有 1 字节）。取值按 RLRS-Protocol v1.0 §3.2：
+    /// 名称 ≤ 255 字节 UTF-8，1 字节长度前缀正好覆盖；<see cref="AddServiceProxy"/> 与
+    /// <see cref="StartHostAsync"/> 注册侧都在这里同一口径校验。
+    /// </summary>
+    public const int MaxServiceNameBytes = 255;
 
     /// <summary>流被拒时的 QUIC 中止码：房主不认识这个服务名（或房主没开服务路由）。</summary>
-    private const int RouteNoSuchService = 0x5003;
+    /// <remarks>
+    /// RLRS-Protocol v1.0 §4.4 把该中止码映射为 <c>E_ROUTE_NOT_FOUND</c>（§3.2 要求不得静默回退默认端口）。
+    /// </remarks>
+    public const int AbortRouteNotFound = 0x5003;
 
     /// <summary>心跳的应答字节（内容无所谓，收到就算活着）。</summary>
     private const byte Pong = 1;
@@ -171,8 +178,15 @@ public sealed class P2PTunnel : IDisposable
     /// 可选的服务名 → 本地端口表。声明了服务的流会按名查表，查不到则直接断开该流。
     /// 中枢要同时服务多个软件时用它：一个 UDP 端口、一条 QUIC 连接即可承载全部。
     /// </param>
+    /// <param name="resolveService">
+    /// 可选的服务名解析回调：静态服务表里没有的名字会再问它一次，返回本机端口则转发，
+    /// 返回 <c>null</c>（或 <c>&lt;= 0</c>）视为未登记并中止该流（<see cref="AbortRouteNotFound"/>）。
+    /// 用于按次创建的数据面服务（RLRS-Protocol §3.3 的 <c>xfer.&lt;transfer_id&gt;</c>），
+    /// 解析回调在每条新流到达时调用，可以随时变化。
+    /// </param>
     public async Task StartHostAsync(int localUdpPort, int targetPort, CancellationToken ct = default,
-                                     IReadOnlyDictionary<string, int>? services = null)
+                                     IReadOnlyDictionary<string, int>? services = null,
+                                     Func<string, int?>? resolveService = null)
     {
         EnsureQuicAvailable();
         EnsureFresh();
@@ -198,7 +212,7 @@ public sealed class P2PTunnel : IDisposable
         };
 
         _listener = await QuicListener.ListenAsync(options, _cts.Token).ConfigureAwait(false);
-        _ = Task.Run(() => AcceptLoopAsync(targetPort, services, _cts.Token), _cts.Token);
+        _ = Task.Run(() => AcceptLoopAsync(targetPort, services, resolveService, _cts.Token), _cts.Token);
 
         // 房主不主动心跳（它是被连的一方），改由看门狗盯「多久没动静」：
         // 对端一旦拔网线或笔记本合盖，QUIC 不会立刻报错，只有静默时间能说明问题。
@@ -376,7 +390,8 @@ public sealed class P2PTunnel : IDisposable
 
     // ===== 房主端循环 =====
 
-    private async Task AcceptLoopAsync(int targetPort, IReadOnlyDictionary<string, int>? services, CancellationToken ct)
+    private async Task AcceptLoopAsync(int targetPort, IReadOnlyDictionary<string, int>? services,
+                                       Func<string, int?>? resolveService, CancellationToken ct)
     {
         var failures = 0;
 
@@ -408,14 +423,15 @@ public sealed class P2PTunnel : IDisposable
 
             _ = Task.Run(async () =>
             {
-                try { await ServeHostConnectionAsync(connection, targetPort, services, ct).ConfigureAwait(false); }
+                try { await ServeHostConnectionAsync(connection, targetPort, services, resolveService, ct).ConfigureAwait(false); }
                 catch { /* 单个连接出问题不影响监听本身 */ }
             }, ct);
         }
     }
 
     private async Task ServeHostConnectionAsync(QuicConnection connection, int targetPort,
-                                                IReadOnlyDictionary<string, int>? services, CancellationToken ct)
+                                                IReadOnlyDictionary<string, int>? services,
+                                                Func<string, int?>? resolveService, CancellationToken ct)
     {
         // 这条连接自己的「最后活动时刻」与「已报过断线」标记：
         // 中枢同时接着多台设备，这两个状态都必须按连接分开算 ——
@@ -523,10 +539,10 @@ public sealed class P2PTunnel : IDisposable
                                     var service = await ReadServiceNameAsync(stream, ct).ConfigureAwait(false);
                                     if (service is null) return;
 
-                                    if (services is null || !services.TryGetValue(service, out port))
+                                    if (!TryResolveService(service, services, resolveService, out port))
                                     {
                                         // 未登记的服务名：明确中止，别让对端在一条永远不会通的流上等超时。
-                                        stream.Abort(QuicAbortDirection.Both, RouteNoSuchService);
+                                        stream.Abort(QuicAbortDirection.Both, AbortRouteNotFound);
                                         return;
                                     }
                                 }
@@ -899,6 +915,37 @@ public sealed class P2PTunnel : IDisposable
         if (nameBuf.Length != len) return null;
 
         return Encoding.UTF8.GetString(nameBuf);
+    }
+
+    /// <summary>
+    /// 解析具名服务要转到哪个本机端口：静态服务表优先，其次问 <c>resolveService</c>。
+    /// 端口非法（≤ 0）或回调抛异常一律按「未登记」处理 —— 回调属于调用方代码，
+    /// 它出错只应让这一条流被拒，不能把整个房主的接受循环带崩。
+    /// </summary>
+    private static bool TryResolveService(string service, IReadOnlyDictionary<string, int>? services,
+                                          Func<string, int?>? resolveService, out int port)
+    {
+        if (services is not null && services.TryGetValue(service, out port) && port > 0) return true;
+
+        if (resolveService is not null)
+        {
+            try
+            {
+                var resolved = resolveService(service);
+                if (resolved is > 0)
+                {
+                    port = resolved.Value;
+                    return true;
+                }
+            }
+            catch
+            {
+                // 解析回调自己出错：当作没找到服务，走统一的中止码
+            }
+        }
+
+        port = 0;
+        return false;
     }
 
     // ===== 证书 =====

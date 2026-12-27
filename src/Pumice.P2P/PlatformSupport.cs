@@ -4,6 +4,13 @@ namespace Pumice.P2P;
 // 但「探测某个平台支不支持」本身就是跨平台代码该做的事，压掉这条分析器告警。
 #pragma warning disable CA1416
 
+/// <summary>
+/// 本端的 QUIC 方向能力，对应 RLRS-Protocol v1.0 §3.6 发现广播里的 <c>link</c> 字段
+/// （<c>can_initiate_quic</c> / <c>can_host_quic</c>）。
+/// 调度器据此把发起方向安排在能发起的一端；两端都为 false 时只能走中继。
+/// </summary>
+public readonly record struct QuicLinkCapabilities(bool CanInitiateQuic, bool CanHostQuic);
+
 /// <summary>运行库所在的操作系统族。</summary>
 public enum OsFamily
 {
@@ -70,6 +77,13 @@ public static class PlatformSupport
         var name = build >= 22000 ? "Windows 11" : build >= 10240 ? "Windows 10" : "Windows";
         return build > 0 ? $"{name} (build {build})" : name;
     }
+
+    /// <summary>
+    /// 本端的 QUIC 方向能力（RLRS-Protocol §3.6 <c>link</c> 口径）。
+    /// 与 <see cref="QuicConnectSupported"/> / <see cref="QuicListenSupported"/> 同源，
+    /// 只是打包成协议广播需要的两个字段，避免各成员自己拼错方向。
+    /// </summary>
+    public static QuicLinkCapabilities QuicLink => new(QuicConnectSupported, QuicListenSupported);
 
     /// <summary>
     /// 能否以「房主」身份监听 QUIC，等对方连入。Android 上为 true（见 <see cref="AndroidConnectGap"/>）。

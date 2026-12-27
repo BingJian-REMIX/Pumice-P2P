@@ -79,6 +79,70 @@ public class TunnelRoutingTests
             Assert.True(string.IsNullOrEmpty(reply), $"未登记的服务名居然拿到了回包：{reply}");
     }
 
+    [Fact]
+    public async Task DynamicResolver_RoutesTransferDataStreams()
+    {
+        if (!P2PTunnel.IsSupported || !P2PTunnel.CanConnect) return;
+
+        await using var alpha = new EchoBackend("alpha");
+        await using var transfer = new EchoBackend("xfer");
+        await using var fallback = new EchoBackend("default");
+
+        var secret = RandomNumberGenerator.GetBytes(32);
+        var hostUdp = P2PTunnel.PickFreeUdpPort(47400);
+        var joinUdp = P2PTunnel.PickFreeUdpPort(47500);
+
+        // RLRS-Protocol §3.3：数据面服务名 xfer.<transfer_id> 是按次创建的，
+        // 不可能在启动时全部写进静态服务表，必须走解析回调。
+        var transferId = Guid.NewGuid();
+        var transferService = Pumice.P2P.Protocol.RlrsServiceRoutes.ForTransfer(transferId);
+
+        using var host = new P2PTunnel(secret);
+        await host.StartHostAsync(hostUdp, fallback.Port,
+            services: new Dictionary<string, int> { ["rlrs.chert"] = alpha.Port },
+            resolveService: name => name == transferService ? transfer.Port : null);
+
+        using var join = new P2PTunnel(secret);
+        await join.ConnectAsync(joinUdp, new IPEndPoint(IPAddress.Loopback, hostUdp), 0);
+
+        var controlProxy = join.AddServiceProxy("rlrs.chert", 0);
+        var transferProxy = join.AddServiceProxy(transferService, 0);
+
+        Assert.Equal("alpha:ping", await RoundTripAsync(controlProxy, "ping"));
+        Assert.Equal("xfer:chunk", await RoundTripAsync(transferProxy, "chunk"));
+
+        // 解析回调返回 null 的名字同样必须被拒，且不能落到默认后端
+        var rejectedProxy = join.AddServiceProxy(Pumice.P2P.Protocol.RlrsServiceRoutes.ForTransfer(Guid.NewGuid()), 0);
+        string? reply = null;
+        var ex = await Record.ExceptionAsync(async () => reply = await RoundTripAsync(rejectedProxy, "ping"));
+        if (ex is null) Assert.True(string.IsNullOrEmpty(reply), $"未登记的数据面服务居然拿到了回包：{reply}");
+    }
+
+    [Fact]
+    public async Task MaxLengthServiceName_RoutesToBackend()
+    {
+        if (!P2PTunnel.IsSupported || !P2PTunnel.CanConnect) return;
+
+        await using var longNameBackend = new EchoBackend("len255");
+        await using var fallback = new EchoBackend("default");
+
+        // SPEC §3.2：服务名上限 255 字节 UTF-8，1 字节长度前缀刚好覆盖
+        var name255 = new string('a', P2PTunnel.MaxServiceNameBytes);
+
+        var secret = RandomNumberGenerator.GetBytes(32);
+        var hostUdp = P2PTunnel.PickFreeUdpPort(47600);
+        var joinUdp = P2PTunnel.PickFreeUdpPort(47700);
+
+        using var host = new P2PTunnel(secret);
+        await host.StartHostAsync(hostUdp, fallback.Port, services: new Dictionary<string, int> { [name255] = longNameBackend.Port });
+
+        using var join = new P2PTunnel(secret);
+        await join.ConnectAsync(joinUdp, new IPEndPoint(IPAddress.Loopback, hostUdp), 0);
+
+        var proxy = join.AddServiceProxy(name255, 0);
+        Assert.Equal("len255:ping", await RoundTripAsync(proxy, "ping"));
+    }
+
     // ===== 辅助 =====
 
     private static async Task<string> RoundTripAsync(int port, string text)

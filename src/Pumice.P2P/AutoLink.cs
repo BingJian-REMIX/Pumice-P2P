@@ -27,6 +27,12 @@ public sealed class AutoLinkOptions
     /// <summary>房主侧：服务名 → 本机端口。</summary>
     public IReadOnlyDictionary<string, int>? Services { get; init; }
 
+    /// <summary>
+    /// 房主侧：服务名解析回调（静态 <see cref="Services"/> 查不到时再问它）。
+    /// 用于 RLRS-Protocol §3.3 按次创建的数据面服务 <c>xfer.&lt;transfer_id&gt;</c>。
+    /// </summary>
+    public Func<string, int?>? ResolveService { get; init; }
+
     /// <summary>加入者侧：本地代理端口（0 表示从 25565 附近顺延挑）。</summary>
     public int PreferredProxyPort { get; init; }
 }
@@ -120,7 +126,8 @@ public static class AutoLinker
             var host = new P2PTunnel(secret);
             try
             {
-                await host.StartHostAsync(options.LocalPort, options.TargetPort, ct, options.Services)
+                await host.StartHostAsync(options.LocalPort, options.TargetPort, ct, options.Services,
+                                          options.ResolveService)
                           .ConfigureAwait(false);
                 return new AutoLink(host, isHost: true, proxyPort: 0);
             }

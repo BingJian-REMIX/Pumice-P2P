@@ -113,6 +113,44 @@ int chertPort = join.AddServiceProxy("chert");   // 同上，各自独立的一�
 一个隧道实例可以接多台设备（`AcceptLoopAsync` 是循环，每条连接独立服务、独立判超时），
 所以「一台机器当中枢、多个客户端接入」不需要开多个实例。
 
+## 对接 RLRS-Protocol（服务表与能力位）
+
+Pumice 只做字节流搬运，不解析控制面语义。`RLRS-Protocol` v1.0（`SPEC.md` §3.2 / §3.3 / §3.6）
+在 Pumice 这一层只约定三件事，对应实现在 `Pumice.P2P.Protocol.RlrsServiceRoutes`：
+
+| 约定 | 值 | 说明 |
+|---|---|---|
+| Brain 汇流服务 | `rlrs` | 固定名 |
+| 成员控制面服务 | `rlrs.<slug>`（= `app_id`） | 14 项固定清单见 `RlrsServiceRoutes.RegisteredApps`，表外名字（如 `rlrs.cobalt`）`ForApp` 直接拒绝 |
+| 文件流转数据面 | `xfer.<transfer_id>` | 按次创建，UUID 统一小写 `D` 格式 |
+| 服务名上限 | **255 字节 UTF-8** | `P2PTunnel.MaxServiceNameBytes`，与 1 字节长度前缀一致（原为 128） |
+| 未登记服务中止码 | `0x5003` | `P2PTunnel.AbortRouteNotFound` → 协议侧 `E_ROUTE_NOT_FOUND`，不得静默回退默认端口 |
+
+数据面服务 `xfer.<transfer_id>` 是每次传输现开的，不可能启动时全写进静态服务表，所以
+`StartHostAsync` / `AutoLinkOptions` 增加了一个解析回调：静态表查不到时再问它。
+
+```csharp
+// 房主：控制面走静态表，数据面走回调（回调可随时变化，按 name 现查现给）
+await host.StartHostAsync(localUdpPort: 47810, targetPort: 25565,
+    services: new Dictionary<string, int> { ["rlrs"] = 8920, ["rlrs.chert"] = 8921 },
+    resolveService: name =>
+        RlrsServiceRoutes.TryParseTransferService(name, out var id) && activeTransfers.TryGetValue(id, out var port)
+            ? port : null);
+
+// 加入者：控制面代理 + 按次数据面代理
+int brainPort   = join.AddServiceProxy(RlrsServiceRoutes.ConvergenceService);     // "rlrs"
+int chertPort   = join.AddServiceProxy(RlrsServiceRoutes.ForApp("rlrs.chert"));   // "rlrs.chert"
+int xferPort    = join.AddServiceProxy(RlrsServiceRoutes.ForTransfer(transferId)); // "xfer.<uuid>"
+```
+
+**链路能力位**：协议发现广播的 `link: { can_initiate_quic, can_host_quic }` 取自
+`PlatformSupport.QuicLink`（`CanInitiateQuic = QuicConnectSupported`、`CanHostQuic = QuicListenSupported`），
+调度器据此决定由哪一端发起 QUIC；Android 上为 `(false, true)`，两端都为 `false` 时只能走中继。
+
+**边界**：WebSocket + JSON 控制面（`/rlrs`）、`_rlrs._udp.local` + UDP 47624 能力广播、
+`auth.challenge/verify` 与 Lithic 令牌、`file.*` 状态机都属于 RLRS-Protocol 层，不在 Pumice 内实现 ——
+Pumice 只保证这些流能被正确按名字送到对应端口，以及未登记名字以 `0x5003` 明确拒绝。
+
 ## 连接状态与故障处理
 
 隧道是长连接，界面需要如实反映「在等」「连上了」「断了」三种状态。这三个信号都在 `P2PTunnel` /
