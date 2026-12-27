@@ -7,7 +7,7 @@ namespace Pumice.P2P;
 /// <summary>
 /// 本端的 QUIC 方向能力，对应 RLRS-Protocol v1.0 §3.6 发现广播里的 <c>link</c> 字段
 /// （<c>can_initiate_quic</c> / <c>can_host_quic</c>）。
-/// 调度器据此把发起方向安排在能发起的一端；两端都为 false 时只能走中继。
+/// 调度器据此把发起方向安排在能发起的一端；两端都为 false 时无法建链（本库不提供中继）。
 /// </summary>
 public readonly record struct QuicLinkCapabilities(bool CanInitiateQuic, bool CanHostQuic);
 

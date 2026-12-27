@@ -119,7 +119,7 @@ public static class AutoLinker
         if (role == PeerRole.Impossible)
             throw new PlatformNotSupportedException(
                 $"两端都无法发起 QUIC 连接（本机 {PlatformSupport.QuicConnectUnavailableReason}），" +
-                "这种组合只能走中继。");
+                "这种组合无法建立隧道（本库不提供中继）。");
 
         if (role == PeerRole.Host)
         {
