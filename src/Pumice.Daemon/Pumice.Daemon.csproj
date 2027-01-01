@@ -8,7 +8,7 @@
     <LangVersion>latest</LangVersion>
     <AssemblyName>pumice-daemon</AssemblyName>
     <RootNamespace>Pumice.Daemon</RootNamespace>
-    <Version>0.2.1</Version>
+    <Version>0.2.2</Version>
     <Description>Pumice P2P 守护进程：本地 loopback 控制面、生态级多服务表注册、断线自动重连与链路管理</Description>
     <IsPackable>false</IsPackable>
   </PropertyGroup>
