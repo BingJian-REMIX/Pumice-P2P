@@ -397,9 +397,10 @@ dotnet test  Pumice.P2P.slnx
 CI 在 Windows / Ubuntu / macOS 三平台跑同一套用例（`.github/workflows/ci.yml`）。  
 平台能力缺失时，相关用例内部先查 `PlatformSupport` 再决定跳过，不会把流水线判红。
 
-单测共 125 项（类库 117 + 守护进程控制面 8），覆盖握手码编解码与篡改检测、身份派生与挑战应答、
-STUN 报文构造与解析、打洞包构造、生态服务表与 owner/TTL 路由、loopback 控制面 HTTP 契约。
-`pumice-daemon selftest` 另提供 10 项免双机端到端自检。真正跨 NAT 的连通性只能双机实测。
+单测共 134 项（类库 118 + 守护进程 16），覆盖握手码编解码与篡改检测、身份派生与挑战应答、
+STUN 报文构造与解析、打洞包构造、生态服务表与 owner/TTL 路由、loopback 控制面 HTTP 契约、
+断线自动重连与具名服务代理重挂。`pumice-daemon selftest` 另提供 11 项免双机端到端自检。
+真正跨 NAT 的连通性只能双机实测。
 
 ## 发布为 NuGet 包
 
@@ -407,7 +408,8 @@ STUN 报文构造与解析、打洞包构造、生态服务表与 owner/TTL 路�
 dotnet pack src/Pumice.P2P/Pumice.P2P.csproj -c Release -o artifacts
 ```
 
-当前处于技术验证阶段，尚未发布到 nuget.org；版本号仍为 `0.1.0`。
+首版包版本 `0.1.0` 对应当前实现 v0.2.2（含 RLRS-Protocol 服务路由、自动重连与具名服务代理）；
+尚未发布到 nuget.org。
 
 
 ## 与 Chert 启动器的关系
