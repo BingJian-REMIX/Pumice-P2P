@@ -153,7 +153,7 @@ int xferPort    = join.AddServiceProxy(RlrsServiceRoutes.ForTransfer(transferId)
 `auth.challenge/verify` 与 Lithic 令牌、`file.*` 状态机都属于 RLRS-Protocol 层，不在 Pumice 内实现 ——
 Pumice 只保证这些流能被正确按名字送到对应端口，以及未登记名字以 `0x5003` 明确拒绝。
 
-## Pumice 守护进程（产品化，v0.2.1）
+## Pumice 守护进程（产品化，v0.2.2）
 
 从类库升级为常驻服务：`src/Pumice.Daemon` 输出 `pumice-daemon`（`net10.0` 跨平台、零第三方依赖），
 只监听 `127.0.0.1` 的本地控制面，让生态成员统一注册服务与建立链路，而不必各自实现握手码与服务表。
@@ -165,6 +165,7 @@ pumice-daemon register rlrs.basalt 8925 --owner basalt.exe
 pumice-daemon register xfer.3a7b1e04-1f2c-4d5e-8a9b-0c1d2e3f4a5b 9010 --ttl-seconds 600
 pumice-daemon offer --label "我的电脑"
 pumice-daemon link --code "CHERT2:..."
+pumice-daemon proxy <link-id> rlrs.basalt      # 加入者侧挂具名服务代理，连本地返回端口直达对方 rlrs.basalt
 pumice-daemon selftest
 ```
 
@@ -176,6 +177,7 @@ pumice-daemon selftest
 | `POST /v1/offer`、`POST /v1/answer` | 生成/解析 `CHERT2:` 握手码（跨网段人工分发，不做 rendezvous/中继） |
 | `POST /v1/links`、`DELETE /v1/links/{id}` | 按握手码或发现指纹建链/断开，自动挂接当前服务表 |
 | `POST /v1/links/{id}/retry` | 唤醒退避中的重连，或重启已达重试上限的链路（`pumice-daemon retry <link-id>`） |
+| `POST /v1/links/{id}/proxy` | 加入者侧按服务名挂具名代理 `{service, preferred_proxy_port}` → `{proxy_port}`；供 `rlrs.<app_id>` / `xfer.<uuid>` 接入 Protocol（`pumice-daemon proxy <link-id> <service>`） |
 | `POST /v1/shutdown` | 优雅退出 |
 
 **服务表契约（`PumiceServiceRegistry`）**：
@@ -199,6 +201,12 @@ pumice-daemon selftest
   避免单个失效候选地址无限挂住；`WaitForCleanupAsync()` 供后台服务在重绑端口前等待异步收尾。
 - `/v1/status` 与 `/v1/links` 暴露 `reconnect.state`（`connected / reconnecting / failed`）、`attempts`、
   `last_error`、`last_reconnected_at`，可用 `pumice-daemon retry <link-id>` 立即唤醒重试。
+
+**具名服务代理与重挂（v0.2.2）**：加入者通过 `POST /v1/links/{id}/proxy` 为 `rlrs.<app_id>` 或
+`xfer.<uuid>` 挂本地 TCP 代理端口，`/v1/links` 的 `service_proxies` 列出 `{service, proxy_port}`；
+同名重复调用幂等返回同一端口。断线自动重连后按原端口逐一重挂，Protocol 客户端无需改连接地址；
+这条通道让 `Rlrs.Protocol` SDK 能经守护进程与 QUIC 隧道跑通真实双端生态调用（见
+`RLRS-Protocol/dotnet/tools/RlrsE2E`）。
 
 **仍未落地（P0 剩余项）**：Windows/macOS 图形托盘、`Lithic` 身份签名验签接入、
 Rust/TS/Kotlin 跨语言 SDK、`0.1.0` 发布到 nuget.org、Android 加入者方案（dotnet/runtime#115450）。

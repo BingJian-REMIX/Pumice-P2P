@@ -58,6 +58,12 @@ public sealed class DaemonControlPlane
                 ? ControlResponse.Ok(new { ok = true, retried = id })
                 : ControlResponse.NotFound("E_NOT_FOUND", $"链路 {id} 不存在");
         }
+        if (method == "POST" && path.EndsWith("/proxy", StringComparison.Ordinal) &&
+            path.StartsWith("/v1/links/", StringComparison.Ordinal))
+        {
+            string id = path["/v1/links/".Length..^"/proxy".Length];
+            return AddServiceProxy(id, request.Body);
+        }
         if (method == "DELETE" && path.StartsWith("/v1/links/", StringComparison.Ordinal))
         {
             string id = path["/v1/links/".Length..];
@@ -253,6 +259,25 @@ public sealed class DaemonControlPlane
         {
             return ControlResponse.Unavailable("E_ROUTE_NOT_FOUND", "建链失败：" + ex.Message);
         }
+    }
+
+    private ControlResponse AddServiceProxy(string linkId, string body)
+    {
+        using var doc = ParseBody(body, out var error);
+        if (error is not null) return error;
+        string? service = GetString(doc!.RootElement, "service");
+        int preferredPort = GetInt(doc!.RootElement, "preferred_proxy_port") ?? 0;
+        if (string.IsNullOrWhiteSpace(service))
+            return ControlResponse.BadRequest("E_INVALID_PARAMS", "缺少 service");
+        try
+        {
+            int port = _state.AddServiceProxy(linkId, service!, preferredPort);
+            return ControlResponse.Created(new { ok = true, service, proxy_port = port });
+        }
+        catch (KeyNotFoundException ex) { return ControlResponse.NotFound("E_NOT_FOUND", ex.Message); }
+        catch (ArgumentException ex) { return ControlResponse.BadRequest("E_INVALID_PARAMS", ex.Message); }
+        catch (InvalidOperationException ex) { return ControlResponse.BadRequest("E_FORBIDDEN", ex.Message); }
+        catch (Exception ex) { return ControlResponse.Unavailable("E_ROUTE_NOT_FOUND", "挂接具名服务代理失败：" + ex.Message); }
     }
 
     private static object ToLinkDto(LinkRecord record) => record.ToDto();

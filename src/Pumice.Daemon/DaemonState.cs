@@ -29,6 +29,9 @@ public sealed record ReconnectPolicy(
     public int EffectiveMaxAttempts => MaxAttempts < 0 ? 0 : MaxAttempts;
 }
 
+/// <summary>具名服务代理记录（重连后按 preferred_port 尽量复用原端口）。</summary>
+internal sealed record ServiceProxyRecord(string Service, int PreferredPort, int ProxyPort);
+
 /// <summary>一条 P2P 链路的运行时记录（含重连状态）。</summary>
 public sealed record LinkRecord(string Id, string PeerFingerprint)
 {
@@ -47,6 +50,9 @@ public sealed record LinkRecord(string Id, string PeerFingerprint)
     internal DiscoveredPeer Peer { get; set; } = null!;
     internal bool FromDiscovery { get; init; }
 
+    /// <summary>加入者侧已挂的具名服务代理；断线重连后按保存的原端口重挂。</summary>
+    internal List<ServiceProxyRecord> ServiceProxies { get; } = [];
+
     public object ToDto() => new
     {
         id = Id,
@@ -54,6 +60,7 @@ public sealed record LinkRecord(string Id, string PeerFingerprint)
         proxy_port = ProxyPort,
         peer_fingerprint = PeerFingerprint,
         peer_count = Link.PeerCount,
+        service_proxies = ServiceProxies.Select(p => new { service = p.Service, proxy_port = p.ProxyPort }).ToArray(),
         linked_at = LinkedAtUtc.ToString("O"),
         reconnect = new
         {
@@ -71,7 +78,7 @@ public sealed record LinkRecord(string Id, string PeerFingerprint)
 /// </summary>
 public sealed class DaemonState : IDisposable
 {
-    public const string Version = "0.2.1";
+    public const string Version = "0.2.2";
     public const string ProtocolVersion = RlrsServiceRoutes.ProtocolVersion;
 
     private readonly object _gate = new();
@@ -209,6 +216,37 @@ public sealed class DaemonState : IDisposable
 
         lock (_gate) _links[record.Id] = record;
         return record;
+    }
+
+    /// <summary>
+    /// 加入者侧：为链路挂一个具名服务代理（如 `rlrs.basalt` / `xfer.&lt;uuid&gt;`）。
+    /// 代理记录随链路保存，断线自动重连后按原端口重挂，客户端无需改连接地址。
+    /// </summary>
+    public int AddServiceProxy(string linkId, string service, int preferredProxyPort = 0)
+    {
+        if (string.IsNullOrWhiteSpace(service))
+            throw new ArgumentException("服务名不能为空", nameof(service));
+        LinkRecord record;
+        ServiceProxyRecord? existing;
+        lock (_gate)
+        {
+            if (!_links.TryGetValue(linkId, out record!))
+                throw new KeyNotFoundException($"链路 {linkId} 不存在");
+            if (record.IsHost)
+                throw new InvalidOperationException("具名服务代理只能在加入者侧链路创建；房主侧由服务表直接路由");
+            existing = record.ServiceProxies.FirstOrDefault(p => string.Equals(p.Service, service, StringComparison.Ordinal));
+        }
+        if (existing is not null) return existing.ProxyPort;
+
+        int port = record.Link.Tunnel.AddServiceProxy(service, preferredProxyPort);
+        lock (_gate)
+        {
+            if (!_links.ContainsKey(linkId)) throw new KeyNotFoundException($"链路 {linkId} 不存在");
+            existing = record.ServiceProxies.FirstOrDefault(p => string.Equals(p.Service, service, StringComparison.Ordinal));
+            if (existing is not null) return existing.ProxyPort;
+            record.ServiceProxies.Add(new ServiceProxyRecord(service, preferredProxyPort, port));
+        }
+        return port;
     }
 
     /// <summary>唤醒一条正在退避中的重连，或重启一条已达上限的链路。</summary>
@@ -457,6 +495,7 @@ public sealed class DaemonState : IDisposable
                         BuildOptions(record.ProxyPort, record.LastEndpoint, localUdp), _cts.Token)
                         .ConfigureAwait(false);
 
+                    ServiceProxyRecord[] proxies;
                     lock (_gate)
                     {
                         if (ct.IsCancellationRequested || !_links.ContainsKey(record.Id))
@@ -476,6 +515,22 @@ public sealed class DaemonState : IDisposable
                         // 先订阅新链路的断线事件，再解除重连中标记，避免中间窗口漏掉二次断线
                         newLink.LinkLost += reason => OnLinkLost(record, newLink, reason);
                         _runtimes.Remove(record.Id);
+                        proxies = record.ServiceProxies.ToArray();
+                    }
+                    // 重连后按原端口重挂所有具名服务代理（rlrs.<app_id> / xfer.<uuid>），
+                    // 让生态客户端的连接地址保持不变；单个失败不影响其余服务
+                    foreach (var p in proxies)
+                    {
+                        try
+                        {
+                            int port = newLink.Tunnel.AddServiceProxy(p.Service, p.ProxyPort);
+                            lock (_gate)
+                            {
+                                int idx = record.ServiceProxies.FindIndex(x => string.Equals(x.Service, p.Service, StringComparison.Ordinal));
+                                if (idx >= 0) record.ServiceProxies[idx] = record.ServiceProxies[idx] with { ProxyPort = port };
+                            }
+                        }
+                        catch { /* 单个代理重挂失败不阻断其它服务 */ }
                     }
                     // 只释放、不取消循环令牌（避免任何仍链着它的对象被误杀）
                     DisposeRuntime(runtime);

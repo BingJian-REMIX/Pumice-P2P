@@ -8,7 +8,7 @@ namespace Pumice.Daemon;
 /// <summary>
 /// Pumice 守护进程 CLI：
 ///   pumice-daemon daemon [--port 47626] [--udp-port 47810] [--target-port 25565] [--no-discovery] [--no-auto-reconnect]
-///   pumice-daemon status | services | register | unregister | peers | offer | answer | link | retry | shutdown | selftest
+///   pumice-daemon status | services | register | unregister | peers | offer | answer | link | retry | proxy | shutdown | selftest
 /// 控制面只监听 127.0.0.1，且不解析 RLRS-Protocol 业务语义。
 /// </summary>
 public static class Program
@@ -35,6 +35,7 @@ public static class Program
             case "answer": return await AnswerAsync(opts).ConfigureAwait(false);
             case "link": return await LinkAsync(opts).ConfigureAwait(false);
             case "retry": return await RetryAsync(opts).ConfigureAwait(false);
+            case "proxy": return await ProxyAsync(opts).ConfigureAwait(false);
             case "shutdown": return await CallAsync(opts, "POST", "/v1/shutdown", "{}").ConfigureAwait(false);
             case "selftest": return SelfTest(opts);
             case "help" or "--help" or "-h": return PrintHelp();
@@ -58,6 +59,7 @@ public static class Program
         Console.WriteLine("  answer <code> [--port N]");
         Console.WriteLine("  link (--code <code> | --peer-fingerprint <fp>) [--proxy-port N] [--port N]");
         Console.WriteLine("  retry <link-id> [--port N]");
+        Console.WriteLine("  proxy <link-id> <service_name> [--proxy-port N] [--port N]");
         Console.WriteLine("  selftest");
         Console.WriteLine();
         Console.WriteLine("服务名：rlrs / rlrs.<slug>（14 项注册表）/ xfer.<uuid>（按次数据面）");
@@ -209,6 +211,18 @@ public static class Program
             return 2;
         }
         return await CallAsync(o, "POST", $"/v1/links/{Uri.EscapeDataString(o.Positional[0])}/retry", "{}")
+            .ConfigureAwait(false);
+    }
+
+    private static async Task<int> ProxyAsync(Options o)
+    {
+        if (o.Positional.Count < 2 || string.IsNullOrWhiteSpace(o.Positional[0]) || string.IsNullOrWhiteSpace(o.Positional[1]))
+        {
+            Console.Error.WriteLine("用法：pumice-daemon proxy <link-id> <service_name> [--proxy-port N]");
+            return 2;
+        }
+        string payload = JsonSerializer.Serialize(new { service = o.Positional[1], preferred_proxy_port = o.ProxyPort ?? 0 });
+        return await CallAsync(o, "POST", $"/v1/links/{Uri.EscapeDataString(o.Positional[0])}/proxy", payload)
             .ConfigureAwait(false);
     }
 

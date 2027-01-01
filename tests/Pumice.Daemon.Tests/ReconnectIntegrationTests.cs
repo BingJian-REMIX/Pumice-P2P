@@ -59,8 +59,11 @@ public sealed class ReconnectIntegrationTests
         await WaitForAsync(() => hostRecord.Link.PeerCount >= 1, 8000);
         Assert.Equal("srv:hello", await RoundTripAsync(proxyPort, "hello"));
 
-        // 断线期间在房主侧新注册生态成员服务
+        // 断线前在房主注册生态服务，并在加入者挂具名代理（rlrs.basalt）
         Assert.True(hostState.Services.TryRegister("rlrs.basalt", basaltBackend.Port, out var err), err);
+        int basaltProxy = joinState.AddServiceProxy(joinRecord.Id, "rlrs.basalt");
+        Assert.Equal("basalt:route", await RoundTripAsync(basaltProxy, "route"));
+        Assert.Equal(basaltProxy, joinState.AddServiceProxy(joinRecord.Id, "rlrs.basalt")); // 幂等返回同端口
 
         var reconnected = new TaskCompletionSource<LinkRecord>(TaskCreationOptions.RunContinuationsAsynchronously);
         joinState.LinkReconnected += r => reconnected.TrySetResult(r);
@@ -72,8 +75,8 @@ public sealed class ReconnectIntegrationTests
         Assert.Equal(proxyPort, joinRecord.ProxyPort);
 
         Assert.Equal("srv:again", await RoundTripAsync(proxyPort, "again"));
-        int basaltProxy = joinRecord.Link.Tunnel.AddServiceProxy("rlrs.basalt", 0);
-        Assert.Equal("basalt:route", await RoundTripAsync(basaltProxy, "route"));
+        // 重连后具名服务代理按原端口自动重挂，客户端无需改连接地址
+        Assert.Equal("basalt:after-reconnect", await RoundTripAsync(basaltProxy, "after-reconnect"));
     }
 
     private static async Task WaitForAsync(Func<bool> predicate, int timeoutMs)
