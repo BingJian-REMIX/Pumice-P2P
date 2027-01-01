@@ -1,0 +1,309 @@
+using System.Net;
+using System.Text;
+using System.Text.Json;
+using Pumice.P2P;
+
+namespace Pumice.Daemon;
+
+/// <summary>
+/// Pumice 守护进程 CLI：
+///   pumice-daemon daemon [--port 47626] [--udp-port 47810] [--target-port 25565] [--no-discovery]
+///   pumice-daemon status | services | register | unregister | peers | offer | answer | link | shutdown | selftest
+/// 控制面只监听 127.0.0.1，且不解析 RLRS-Protocol 业务语义。
+/// </summary>
+public static class Program
+{
+    public const int DefaultControlPort = 47626;
+
+    public static async Task<int> Main(string[] args)
+    {
+        try { Console.OutputEncoding = new UTF8Encoding(false); } catch { }
+
+        if (args.Length == 0) return PrintHelp();
+        string command = args[0].ToLowerInvariant();
+        var opts = Options.Parse(args.Skip(1));
+
+        switch (command)
+        {
+            case "daemon": return RunDaemon(opts);
+            case "status": return await CallAsync(opts, "GET", "/v1/status").ConfigureAwait(false);
+            case "services": return await CallAsync(opts, "GET", "/v1/services").ConfigureAwait(false);
+            case "register": return await RegisterAsync(opts).ConfigureAwait(false);
+            case "unregister": return await UnregisterAsync(opts).ConfigureAwait(false);
+            case "peers": return await CallAsync(opts, "GET", "/v1/peers").ConfigureAwait(false);
+            case "offer": return await OfferAsync(opts).ConfigureAwait(false);
+            case "answer": return await AnswerAsync(opts).ConfigureAwait(false);
+            case "link": return await LinkAsync(opts).ConfigureAwait(false);
+            case "shutdown": return await CallAsync(opts, "POST", "/v1/shutdown", "{}").ConfigureAwait(false);
+            case "selftest": return SelfTest(opts);
+            case "help" or "--help" or "-h": return PrintHelp();
+            default:
+                Console.Error.WriteLine($"未知命令：{command}");
+                return 2;
+        }
+    }
+
+    private static int PrintHelp()
+    {
+        Console.WriteLine("pumice-daemon —— Pumice P2P 守护进程与生态级服务表");
+        Console.WriteLine();
+        Console.WriteLine("  daemon [--port 47626] [--udp-port 47810] [--target-port 25565] [--no-discovery] [--label X]");
+        Console.WriteLine("  status | services | peers | shutdown   [--port N]");
+        Console.WriteLine("  register <service_name> <local_port> [--owner X] [--ttl-seconds N] [--port N]");
+        Console.WriteLine("  unregister <service_name> [--owner X] [--port N]");
+        Console.WriteLine("  offer [--try-stun] [--try-upnp] [--label X] [--port N]");
+        Console.WriteLine("  answer <code> [--port N]");
+        Console.WriteLine("  link (--code <code> | --peer-fingerprint <fp>) [--proxy-port N] [--port N]");
+        Console.WriteLine("  selftest");
+        Console.WriteLine();
+        Console.WriteLine("服务名：rlrs / rlrs.<slug>（14 项注册表）/ xfer.<uuid>（按次数据面）");
+        Console.WriteLine("边界：只做字节流路由与链路管理；RLRS-Protocol 语义由生态应用层实现。");
+        return 0;
+    }
+
+    private static int RunDaemon(Options o)
+    {
+        using var state = new DaemonState(o.UdpPort, o.TargetPort, startDiscovery: !o.NoDiscovery, label: o.Label);
+        using var shutdownSignal = new ManualResetEventSlim(false);
+        LoopbackHttpServer server;
+
+        try
+        {
+            server = new LoopbackHttpServer(IPAddress.Loopback, o.ControlPort,
+                new DaemonControlPlane(state, () => shutdownSignal.Set()).Handle);
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"控制面监听失败：{ex.Message}（是否已有守护进程在端口 {o.ControlPort}？）");
+            return 1;
+        }
+
+        using (server)
+        {
+            Console.WriteLine(JsonSerializer.Serialize(new
+            {
+                ok = true,
+                daemon = true,
+                version = DaemonState.Version,
+                control_port = server.Port,
+                udp_port = state.UdpPort,
+                identity_fingerprint = state.Identity.Fingerprint,
+                discovery = state.Discovery is not null,
+                link = new { can_initiate_quic = PlatformSupport.QuicLink.CanInitiateQuic,
+                             can_host_quic = PlatformSupport.QuicLink.CanHostQuic },
+            }));
+            Console.Out.Flush();
+
+            Console.CancelKeyPress += (_, e) => { e.Cancel = true; shutdownSignal.Set(); };
+            shutdownSignal.Wait();
+        }
+
+        Console.WriteLine("Pumice 守护进程已退出。");
+        return 0;
+    }
+
+    private static async Task<int> CallAsync(Options o, string method, string path, string? body = null)
+    {
+        try
+        {
+            using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
+            using var req = new HttpRequestMessage(new HttpMethod(method), $"http://127.0.0.1:{o.ControlPort}{path}");
+            if (body is not null) req.Content = new StringContent(body, Encoding.UTF8, "application/json");
+            using var resp = await client.SendAsync(req).ConfigureAwait(false);
+            string text = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
+            Console.WriteLine(text);
+            return resp.IsSuccessStatusCode ? 0 : 1;
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine(JsonSerializer.Serialize(new { ok = false, error = ex.Message }));
+            return 1;
+        }
+    }
+
+    private static async Task<int> RegisterAsync(Options o)
+    {
+        if (o.Positional.Count < 2)
+        {
+            Console.Error.WriteLine("用法：pumice-daemon register <service_name> <local_port>");
+            return 2;
+        }
+        if (!int.TryParse(o.Positional[1], out int port))
+        {
+            Console.Error.WriteLine("local_port 必须是整数");
+            return 2;
+        }
+        var payload = new Dictionary<string, object> { ["name"] = o.Positional[0], ["port"] = port };
+        if (o.Owner is not null) payload["owner"] = o.Owner;
+        if (o.TtlSeconds is { } ttl) payload["ttl_seconds"] = ttl;
+        return await CallAsync(o, "POST", "/v1/services", JsonSerializer.Serialize(payload)).ConfigureAwait(false);
+    }
+
+    private static async Task<int> UnregisterAsync(Options o)
+    {
+        if (o.Positional.Count < 1)
+        {
+            Console.Error.WriteLine("用法：pumice-daemon unregister <service_name>");
+            return 2;
+        }
+        var payload = new Dictionary<string, object> { ["name"] = o.Positional[0] };
+        if (o.Owner is not null) payload["owner"] = o.Owner;
+        return await CallAsync(o, "POST", "/v1/services/unregister", JsonSerializer.Serialize(payload)).ConfigureAwait(false);
+    }
+
+    private static async Task<int> OfferAsync(Options o)
+    {
+        var payload = new Dictionary<string, object>();
+        if (o.Label is not null) payload["label"] = o.Label;
+        if (o.TryStun) payload["try_stun"] = true;
+        if (o.TryUpnp) payload["try_upnp"] = true;
+        return await CallAsync(o, "POST", "/v1/offer", JsonSerializer.Serialize(payload)).ConfigureAwait(false);
+    }
+
+    private static async Task<int> AnswerAsync(Options o)
+    {
+        if (o.Positional.Count < 1)
+        {
+            Console.Error.WriteLine("用法：pumice-daemon answer <code>");
+            return 2;
+        }
+        return await CallAsync(o, "POST", "/v1/answer",
+            JsonSerializer.Serialize(new { code = o.Positional[0] })).ConfigureAwait(false);
+    }
+
+    private static async Task<int> LinkAsync(Options o)
+    {
+        if (o.Code is null && o.PeerFingerprint is null)
+        {
+            Console.Error.WriteLine("用法：pumice-daemon link (--code <code> | --peer-fingerprint <fp>)");
+            return 2;
+        }
+        var payload = new Dictionary<string, object>();
+        if (o.Code is not null) payload["code"] = o.Code;
+        if (o.PeerFingerprint is not null) payload["peer_fingerprint"] = o.PeerFingerprint;
+        if (o.ProxyPort is { } p) payload["preferred_proxy_port"] = p;
+        return await CallAsync(o, "POST", "/v1/links", JsonSerializer.Serialize(payload)).ConfigureAwait(false);
+    }
+
+    private static int SelfTest(Options o)
+    {
+        int pass = 0, fail = 0;
+        void Check(string name, bool cond, string detail = "")
+        {
+            if (cond) { pass++; Console.WriteLine($"[PASS] {name}"); }
+            else { fail++; Console.WriteLine($"[FAIL] {name} {detail}"); }
+        }
+
+        using var state = new DaemonState(0, 25565, startDiscovery: false);
+        using var shutdown = new ManualResetEventSlim(false);
+        using var server = new LoopbackHttpServer(IPAddress.Loopback, 0,
+            new DaemonControlPlane(state, () => shutdown.Set()).Handle);
+
+        Check("控制面仅绑定 loopback", IPAddress.IsLoopback(server.BindAddress));
+        string root = $"http://127.0.0.1:{server.Port}";
+        using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+
+        string Get(string path) => client.GetStringAsync(root + path).GetAwaiter().GetResult();
+        string Post(string path, string body) =>
+            client.PostAsync(root + path, new StringContent(body, Encoding.UTF8, "application/json"))
+                  .GetAwaiter().GetResult().Content.ReadAsStringAsync().GetAwaiter().GetResult();
+
+        using (var doc = JsonDocument.Parse(Get("/v1/status")))
+        {
+            var r = doc.RootElement;
+            Check("status 声明版本与协议版本", r.GetProperty("version").GetString() == DaemonState.Version &&
+                  r.GetProperty("protocol_version").GetString() == "1.0");
+            Check("status 暴露 link 能力位", r.GetProperty("link").TryGetProperty("can_initiate_quic", out _));
+        }
+
+        string reg = Post("/v1/services", """{"name":"rlrs.basalt","port":8925,"owner":"basalt.exe"}""");
+        Check("注册 14 项成员控制面服务", reg.Contains("\"ok\":true") && reg.Contains("8925"), reg);
+        Check("Resolve 回调命中", state.Services.Resolve("rlrs.basalt") == 8925);
+
+        string bad = Post("/v1/services", """{"name":"rlrs.cobalt","port":1234}""");
+        Check("拒绝表外成员服务", bad.Contains("E_ROUTE_NOT_FOUND"), bad);
+
+        string xfer = Post("/v1/services", """{"name":"xfer.3a7b1e04-1f2c-4d5e-8a9b-0c1d2e3f4a5b","port":9010,"ttl_seconds":1}""");
+        Check("注册按次数据面服务", xfer.Contains("\"ok\":true") && xfer.Contains("9010"), xfer);
+
+        string unreg = Post("/v1/services/unregister", """{"name":"rlrs.basalt","owner":"other"}""");
+        Check("Owner 不匹配拒绝注销", unreg.Contains("E_FORBIDDEN"), unreg);
+
+        string offer = Post("/v1/offer", "{}");
+        Check("生成 CHERT2 握手码", offer.Contains("CHERT2:") && offer.Contains("\"ok\":true"), offer);
+
+        string badRoute = client.GetAsync(root + "/v1/nonexistent").GetAwaiter().GetResult()
+            .Content.ReadAsStringAsync().GetAwaiter().GetResult();
+        Check("未知路由返回 E_ROUTE_NOT_FOUND", badRoute.Contains("E_ROUTE_NOT_FOUND"), badRoute);
+
+        Console.WriteLine($"Pumice 守护进程自检：{pass} PASS / {fail} FAIL");
+        return fail == 0 ? 0 : 1;
+    }
+
+    private sealed class Options
+    {
+        public int ControlPort { get; init; } = DefaultControlPort;
+        public int UdpPort { get; init; } = P2POffer.DefaultUdpPort;
+        public int TargetPort { get; init; } = 25565;
+        public bool NoDiscovery { get; init; }
+        public string? Label { get; init; }
+        public string? Owner { get; init; }
+        public int? TtlSeconds { get; init; }
+        public bool TryStun { get; init; }
+        public bool TryUpnp { get; init; }
+        public string? Code { get; init; }
+        public string? PeerFingerprint { get; init; }
+        public int? ProxyPort { get; init; }
+        public List<string> Positional { get; init; } = [];
+
+        public static Options Parse(IEnumerable<string> args)
+        {
+            var list = args.ToList();
+            var o = new Options();
+            var positional = new List<string>();
+            int? controlPort = null, udpPort = null, targetPort = null, ttl = null;
+            bool noDiscovery = false, tryStun = false, tryUpnp = false;
+            string? label = null, owner = null, code = null, fp = null;
+            int? proxyPort = null;
+
+            for (int i = 0; i < list.Count; i++)
+            {
+                string a = list[i];
+                string Next() => i + 1 < list.Count ? list[++i] : throw new ArgumentException($"缺少 {a} 的参数");
+                switch (a)
+                {
+                    case "--port": controlPort = int.Parse(Next()); break;
+                    case "--udp-port": udpPort = int.Parse(Next()); break;
+                    case "--target-port": targetPort = int.Parse(Next()); break;
+                    case "--label": label = Next(); break;
+                    case "--owner": owner = Next(); break;
+                    case "--ttl-seconds": ttl = int.Parse(Next()); break;
+                    case "--code": code = Next(); break;
+                    case "--peer-fingerprint": fp = Next(); break;
+                    case "--proxy-port": proxyPort = int.Parse(Next()); break;
+                    case "--no-discovery": noDiscovery = true; break;
+                    case "--try-stun": tryStun = true; break;
+                    case "--try-upnp": tryUpnp = true; break;
+                    default: positional.Add(a); break;
+                }
+            }
+
+            return new Options
+            {
+                ControlPort = controlPort ?? DefaultControlPort,
+                UdpPort = udpPort ?? P2POffer.DefaultUdpPort,
+                TargetPort = targetPort ?? 25565,
+                NoDiscovery = noDiscovery,
+                Label = label,
+                Owner = owner,
+                TtlSeconds = ttl,
+                TryStun = tryStun,
+                TryUpnp = tryUpnp,
+                Code = code,
+                PeerFingerprint = fp,
+                ProxyPort = proxyPort,
+                Positional = positional,
+            };
+        }
+    }
+}

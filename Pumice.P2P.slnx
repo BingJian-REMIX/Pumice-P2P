@@ -1,8 +1,10 @@
 <Solution>
   <Folder Name="/src/">
     <Project Path="src/Pumice.P2P/Pumice.P2P.csproj" />
+    <Project Path="src/Pumice.Daemon/Pumice.Daemon.csproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/Pumice.P2P.Tests/Pumice.P2P.Tests.csproj" />
+    <Project Path="tests/Pumice.Daemon.Tests/Pumice.Daemon.Tests.csproj" />
   </Folder>
 </Solution>

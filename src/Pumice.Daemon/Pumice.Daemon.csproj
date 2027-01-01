@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <AssemblyName>pumice-daemon</AssemblyName>
+    <RootNamespace>Pumice.Daemon</RootNamespace>
+    <Version>0.2.0</Version>
+    <Description>Pumice P2P 守护进程：本地 loopback 控制面、生态级多服务表注册与链路管理</Description>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Pumice.P2P\Pumice.P2P.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Pumice.Daemon.Tests" />
+  </ItemGroup>
+
+</Project>

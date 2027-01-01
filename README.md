@@ -18,6 +18,8 @@ UDP 打洞 + QUIC 隧道。让两台处在不同 NAT 后面的机器，在不改
 | `P2PTunnel`             | QUIC 隧道：本地开一个 TCP 代理口，把连接复用进一条 QUIC 连接，对端再拆成到目标端口的连接        |
 | `LanDiscovery`          | 局域网零配置发现：mDNS 广播公钥与 nonce，同网段内自动找到对端                        |
 | `AutoLinker`            | 把发现结果直接接成隧道：派生密钥、按双方能力协商角色、建连                                |
+| `PumiceServiceRegistry` | RLRS 生态级多服务表：按服务名路由本机端口，支持 owner 归属、按次数据面 TTL 与 `0x5003` 拒绝 |
+| `Pumice.Daemon`         | `pumice-daemon` 守护进程：loopback 控制面、服务表注册、握手码与链路管理（只传字节流）         |
 
 ## 连接流程
 
@@ -150,6 +152,43 @@ int xferPort    = join.AddServiceProxy(RlrsServiceRoutes.ForTransfer(transferId)
 **边界**：WebSocket + JSON 控制面（`/rlrs`）、`_rlrs._udp.local` + UDP 47624 能力广播、
 `auth.challenge/verify` 与 Lithic 令牌、`file.*` 状态机都属于 RLRS-Protocol 层，不在 Pumice 内实现 ——
 Pumice 只保证这些流能被正确按名字送到对应端口，以及未登记名字以 `0x5003` 明确拒绝。
+
+## Pumice 守护进程（产品化，v0.2.0）
+
+从类库升级为常驻服务：`src/Pumice.Daemon` 输出 `pumice-daemon`（`net10.0` 跨平台、零第三方依赖），
+只监听 `127.0.0.1` 的本地控制面，让生态成员统一注册服务与建立链路，而不必各自实现握手码与服务表。
+
+```bash
+dotnet run --project src/Pumice.Daemon -- daemon --port 47626 --udp-port 47810
+pumice-daemon status
+pumice-daemon register rlrs.basalt 8925 --owner basalt.exe
+pumice-daemon register xfer.3a7b1e04-1f2c-4d5e-8a9b-0c1d2e3f4a5b 9010 --ttl-seconds 600
+pumice-daemon offer --label "我的电脑"
+pumice-daemon link --code "CHERT2:..."
+pumice-daemon selftest
+```
+
+| 路由 | 作用 |
+|---|---|
+| `GET /v1/status` | 版本、协议版本、`link.can_initiate_quic / can_host_quic`、服务表、链路列表 |
+| `GET /v1/services`、`POST /v1/services`、`DELETE /v1/services/{name}` | 生态服务表查询/注册/注销 |
+| `GET /v1/peers` | 局域网 mDNS 发现列表（指纹、能力位、候选地址） |
+| `POST /v1/offer`、`POST /v1/answer` | 生成/解析 `CHERT2:` 握手码（跨网段人工分发，不做 rendezvous/中继） |
+| `POST /v1/links`、`DELETE /v1/links/{id}` | 按握手码或发现指纹建链/断开，自动挂接当前服务表 |
+| `POST /v1/shutdown` | 优雅退出 |
+
+**服务表契约（`PumiceServiceRegistry`）**：
+- 名称严格限定为 `rlrs`（Brain 汇流）、`rlrs.<slug>`（14 项注册表内，见 `RlrsServiceRoutes.IsAppService`）、
+  `xfer.<uuid>`（文件流转数据面按次服务，缺省 TTL 10 分钟）；表外名字拒绝并返回 `E_ROUTE_NOT_FOUND`。
+- `owner` 保护：带 owner 注册的服务只能由同一 owner 更新或注销，否则 `E_FORBIDDEN`（HTTP 403）。
+- `BuildStaticSnapshot()` 喂给 `AutoLinkOptions.Services`，`ResolveService` 回调喂给 `ResolveService`，
+  静态控制面与动态数据面共用同一条 QUIC 隧道；未登记服务仍由 `P2PTunnel` 以 `0x5003` 明确中止。
+- `status` 的 `identity_fingerprint` 按 32 字节公钥 `u` 计算（与 `LanDiscovery` 一致），
+  握手码内的 `fingerprint` 按 64 字节 `u‖y` 计算（与 `P2POffer.Encode/TryDecode` 一致）。
+
+**仍未落地（P0 剩余项）**：Windows/macOS 图形托盘、`Lithic` 身份签名验签接入、
+Rust/TS/Kotlin 跨语言 SDK、`0.1.0` 发布到 nuget.org、Android 加入者方案（dotnet/runtime#115450）。
+守护进程本身**不解析 RLRS-Protocol 的 JSON-RPC 信封、action 或权限**，这些由生态应用层承担。
 
 ## 连接状态与故障处理
 
@@ -336,8 +375,9 @@ dotnet test  Pumice.P2P.slnx
 CI 在 Windows / Ubuntu / macOS 三平台跑同一套用例（`.github/workflows/ci.yml`）。  
 平台能力缺失时，相关用例内部先查 `PlatformSupport` 再决定跳过，不会把流水线判红。
 
-单测覆盖三块不需要第二台机器就能验的部分：握手码编解码与篡改检测、身份派生与挑战应答、  
-STUN 报文构造与解析、打洞包构造。真正跨 NAT 的连通性只能双机实测。
+单测共 125 项（类库 117 + 守护进程控制面 8），覆盖握手码编解码与篡改检测、身份派生与挑战应答、
+STUN 报文构造与解析、打洞包构造、生态服务表与 owner/TTL 路由、loopback 控制面 HTTP 契约。
+`pumice-daemon selftest` 另提供 10 项免双机端到端自检。真正跨 NAT 的连通性只能双机实测。
 
 ## 发布为 NuGet 包
 
