@@ -98,6 +98,12 @@ public sealed class P2PTunnel : IDisposable
     public static readonly TimeSpan DefaultHandshakeTimeout = TimeSpan.FromSeconds(10);
 
     /// <summary>
+    /// QUIC 传输层连接超时（不含应用层挑战应答）。断线重连时若旧 NAT 映射还没恢复，
+    /// 没有这个上限会让第一个候选地址无限挂住，退避重试永远走不到下一轮。
+    /// </summary>
+    public static readonly TimeSpan DefaultConnectTimeout = TimeSpan.FromSeconds(5);
+
+    /// <summary>
     /// 接受连接连续失败几次就认定监听器已经废了。
     /// 低于这个次数可能是单次的瞬时错误（对端在建连中途消失），重试有意义。
     /// </summary>
@@ -107,6 +113,8 @@ public sealed class P2PTunnel : IDisposable
     private CancellationTokenSource? _cts;
     private QuicListener? _listener;
     private QuicConnection? _connection;
+    /// <summary>Stop() 发起的异步释放任务；后台守护进程重连前可等它真正回收 UDP/TCP 端口。</summary>
+    private Task? _cleanup;
     /// <summary>本地代理端口。一个隧道可以有多个：默认服务一个，每个具名服务再各一个。</summary>
     private readonly List<TcpListener> _proxies = new();
 
@@ -137,6 +145,9 @@ public sealed class P2PTunnel : IDisposable
     /// 超过它就断开那条连接 —— 宁可错杀一个慢半拍的连入方，也不能让不说话的连接无限堆积。
     /// </summary>
     public TimeSpan HandshakeTimeout { get; set; } = DefaultHandshakeTimeout;
+
+    /// <summary>QUIC 连接超时；只在建立隧道前调整（测试会调短）。</summary>
+    public TimeSpan ConnectTimeout { get; set; } = DefaultConnectTimeout;
 
     /// <summary>
     /// 当前平台能否以**房主**身份启动 QUIC 监听（被对方连入）。
@@ -252,7 +263,9 @@ public sealed class P2PTunnel : IDisposable
             }
         };
 
-        _connection = await QuicConnection.ConnectAsync(options, _cts.Token).ConfigureAwait(false);
+        _connection = await WithTimeoutAsync(ConnectTimeout, _cts.Token,
+                t => QuicConnection.ConnectAsync(options, t))
+            .ConfigureAwait(false);
         var connection = _connection;
 
         // 第一条流是控制流：互相出题，证明自己持有对方公钥对应的私钥。
@@ -360,19 +373,38 @@ public sealed class P2PTunnel : IDisposable
         // 1) 从 UI 线程调用会同步阻塞近 0.6 秒；
         // 2) 一旦等超时，字段被置 null 后对象就再没人释放了 —— 这才是真正的泄漏。
         // DisposeAsync / CloseAsync 自身就会让进行中的操作失败，不需要等它完成。
+        var cleanups = new List<Task>();
         if (_listener is { } listener)
         {
             _listener = null;
-            _ = listener.DisposeAsync().AsTask();
+            cleanups.Add(listener.DisposeAsync().AsTask());
         }
         if (_connection is { } connection)
         {
             _connection = null;
-            _ = CloseQuietlyAsync(connection);
+            cleanups.Add(CloseQuietlyAsync(connection));
         }
+        _cleanup = cleanups.Count == 0 ? null : Task.WhenAll(cleanups);
 
         _cts?.Dispose();
         _cts = null;
+    }
+
+    /// <summary>
+    /// 等待 <see cref="Stop"/> 发起的异步收尾完成，确保 UDP/TCP 端口已释放。
+    /// UI 线程不必调它（Stop 不阻塞是刻意的）；后台服务重连前调它可以避开端口复用竞态。
+    /// </summary>
+    public async Task WaitForCleanupAsync(TimeSpan? timeout = null)
+    {
+        if (_cleanup is not { } task) return;
+        try
+        {
+            if (timeout is { } limit)
+                await Task.WhenAny(task, Task.Delay(limit)).ConfigureAwait(false);
+            else
+                await task.ConfigureAwait(false);
+        }
+        catch { /* 收尾异常不影响重连 */ }
     }
 
     private static async Task CloseQuietlyAsync(QuicConnection connection)
@@ -511,7 +543,15 @@ public sealed class P2PTunnel : IDisposable
                 {
                     QuicStream stream;
                     try { stream = await connection.AcceptInboundStreamAsync(ct).ConfigureAwait(false); }
-                    catch { return; }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
+                    catch (Exception ex)
+                    {
+                        // 对端主动关闭/网络中断时 AcceptInboundStreamAsync 会抛错。
+                        // 以前这里直接 return（只由 finally 减 PeerCount），房主因此永远收不到 LinkLost，
+                        // 守护进程的自动重连与服务表重挂也就无从触发；只有主动 Stop() 取消才算正常退出。
+                        ReportLost($"对端连接中断：{ex.Message}");
+                        return;
+                    }
 
                     _ = Task.Run(async () =>
                     {
@@ -710,6 +750,9 @@ public sealed class P2PTunnel : IDisposable
 
         LinkLost?.Invoke(reason);
     }
+
+    /// <summary>仅供测试模拟断线，验证上层对 <see cref="LinkLost"/> 的处理。</summary>
+    internal void SimulateLinkLost(string reason) => ReportLinkLost(reason);
 
     // ===== 转发 =====
 

@@ -40,6 +40,8 @@
   -->
   <ItemGroup>
     <InternalsVisibleTo Include="Pumice.P2P.Tests" />
+    <!-- 守护进程测试需要构造模拟 AutoLink 来验证断线自动重连 -->
+    <InternalsVisibleTo Include="Pumice.Daemon.Tests" />
   </ItemGroup>
 
   <!--

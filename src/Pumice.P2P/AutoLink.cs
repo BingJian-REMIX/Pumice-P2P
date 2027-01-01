@@ -1,3 +1,4 @@
+using System.Net;
 using Pumice.P2P.Discovery;
 
 namespace Pumice.P2P;
@@ -35,6 +36,12 @@ public sealed class AutoLinkOptions
 
     /// <summary>加入者侧：本地代理端口（0 表示从 25565 附近顺延挑）。</summary>
     public int PreferredProxyPort { get; init; }
+
+    /// <summary>加入者侧：单个候选地址的 QUIC 连接超时。</summary>
+    public TimeSpan ConnectTimeout { get; init; } = P2PTunnel.DefaultConnectTimeout;
+
+    /// <summary>上一次成功的对端地址；重连时优先试它，避免从已失效的候选开始逐个超时。</summary>
+    public IPEndPoint? PreferredEndpoint { get; init; }
 }
 
 /// <summary>
@@ -44,11 +51,12 @@ public sealed class AutoLink : IDisposable
 {
     private readonly P2PTunnel _tunnel;
 
-    internal AutoLink(P2PTunnel tunnel, bool isHost, int proxyPort)
+    internal AutoLink(P2PTunnel tunnel, bool isHost, int proxyPort, IPEndPoint? remoteEndPoint = null)
     {
         _tunnel = tunnel;
         IsHost = isHost;
         ProxyPort = proxyPort;
+        RemoteEndPoint = remoteEndPoint;
     }
 
     /// <summary>本端是不是房主。房主侧没有本地代理端口（它不向外连）。</summary>
@@ -84,10 +92,16 @@ public sealed class AutoLink : IDisposable
         remove => _tunnel.ProxyStopped -= value;
     }
 
+    /// <summary>加入者侧：本次连上的对端地址（供重连时优先复用）；房主侧为 null。</summary>
+    public IPEndPoint? RemoteEndPoint { get; }
+
     /// <summary>当前连着的设备数；房主侧是多台，加入者侧是 0 或 1。</summary>
     public int PeerCount => _tunnel.PeerCount;
 
     public void Dispose() => _tunnel.Dispose();
+
+    /// <summary>仅供测试模拟断线。</summary>
+    internal void SimulateLinkLost(string reason) => _tunnel.SimulateLinkLost(reason);
 }
 
 /// <summary>
@@ -139,15 +153,19 @@ public static class AutoLinker
         }
 
         // 加入者：候选逐个试。每次都用新实例，避免上一条失败连接的残留状态影响下一次。
+        var candidates = options.PreferredEndpoint is { } preferred
+            ? new[] { preferred }.Concat(peer.Candidates.Where(c => !c.Equals(preferred))).ToArray()
+            : peer.Candidates;
+
         Exception? last = null;
-        foreach (var candidate in peer.Candidates)
+        foreach (var candidate in candidates)
         {
-            var join = new P2PTunnel(secret);
+            var join = new P2PTunnel(secret) { ConnectTimeout = options.ConnectTimeout };
             try
             {
                 var port = await join.ConnectAsync(options.LocalPort, candidate, options.PreferredProxyPort, ct)
                                      .ConfigureAwait(false);
-                return new AutoLink(join, isHost: false, proxyPort: port);
+                return new AutoLink(join, isHost: false, proxyPort: port, remoteEndPoint: candidate);
             }
             catch (OperationCanceledException)
             {
@@ -158,6 +176,9 @@ public static class AutoLinker
             {
                 last = ex;
                 join.Dispose();
+                // Stop() 不等待 UDP 套节字异步收尾；候选间留一点空隙，避免下一个候选撞上未释放的本地端口
+                try { await Task.Delay(40, ct).ConfigureAwait(false); }
+                catch (OperationCanceledException) { throw; }
             }
         }
 

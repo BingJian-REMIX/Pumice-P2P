@@ -143,6 +143,32 @@ public sealed class ServiceRegistryTests
     }
 
     [Fact]
+    public void 实时视图在线反映注册注销与过期()
+    {
+        var reg = new PumiceServiceRegistry();
+        IReadOnlyDictionary<string, int> live = reg.LiveView;
+
+        Assert.False(live.ContainsKey("rlrs.chert"));
+        Assert.False(live.TryGetValue("rlrs.chert", out _));
+
+        Assert.True(reg.TryRegister("rlrs.chert", 8921, out _));
+        Assert.True(live.ContainsKey("rlrs.chert"));
+        Assert.Equal(8921, live["rlrs.chert"]);
+        Assert.Equal(8921, live.Single(kv => kv.Key == "rlrs.chert").Value);
+
+        Assert.True(reg.TryUnregister("rlrs.chert", out _));
+        Assert.False(live.ContainsKey("rlrs.chert"));
+        Assert.False(live.TryGetValue("rlrs.chert", out _));
+        Assert.Throws<KeyNotFoundException>(() => _ = live["rlrs.chert"]);
+
+        string xfer = RlrsServiceRoutes.ForTransfer(Guid.NewGuid());
+        Assert.True(reg.TryRegister(xfer, 9010, out _, ttl: TimeSpan.FromMilliseconds(30)));
+        Assert.Equal(9010, live[xfer]);
+        Thread.Sleep(60);
+        Assert.False(live.TryGetValue(xfer, out _));
+    }
+
+    [Fact]
     public void 并发注册与解析线程安全()
     {
         var reg = new PumiceServiceRegistry();

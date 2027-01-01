@@ -38,6 +38,17 @@ public sealed class PumiceServiceRegistry
     private readonly object _gate = new();
     private readonly Dictionary<string, PumiceServiceEntry> _entries = new(StringComparer.Ordinal);
 
+    public PumiceServiceRegistry() => LiveView = new LiveStaticView(this);
+
+    /// <summary>
+    /// 实时服务表视图：可直接作为 <c>AutoLinkOptions.Services</c> / <c>StartHostAsync(services:)</c> 传入。
+    /// <para>
+    /// 每条具名流到达时才查表，因此在线注册/注销、以及断线重连后都会自动挂上当前服务，
+    /// 不必像 <see cref="BuildStaticSnapshot"/> 那样把建链那一刻的快照焊死在链路上。
+    /// </para>
+    /// </summary>
+    public IReadOnlyDictionary<string, int> LiveView { get; }
+
     /// <summary>当前未过期的条目数。</summary>
     public int Count
     {
@@ -234,5 +245,31 @@ public sealed class PumiceServiceRegistry
 
         error = $"E_ROUTE_NOT_FOUND: 服务名 {name} 不在 RLRS 生态注册表内";
         return false;
+    }
+
+    /// <summary><see cref="LiveView"/> 的实现：把查找实时转给 <see cref="Resolve"/>。</summary>
+    private sealed class LiveStaticView(PumiceServiceRegistry registry) : IReadOnlyDictionary<string, int>
+    {
+        public int this[string key] => registry.Resolve(key)
+            ?? throw new KeyNotFoundException($"服务 {key} 未登记");
+
+        public IEnumerable<string> Keys => registry.Snapshot().Select(e => e.Name);
+        public IEnumerable<int> Values => registry.Snapshot().Select(e => e.Port);
+        public int Count => registry.Count;
+
+        public bool ContainsKey(string key) => registry.Resolve(key) is not null;
+
+        public bool TryGetValue(string key, out int value)
+        {
+            var port = registry.Resolve(key);
+            if (port is null) { value = 0; return false; }
+            value = port.Value;
+            return true;
+        }
+
+        public IEnumerator<KeyValuePair<string, int>> GetEnumerator()
+            => registry.Snapshot().Select(e => new KeyValuePair<string, int>(e.Name, e.Port)).GetEnumerator();
+
+        System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
     }
 }

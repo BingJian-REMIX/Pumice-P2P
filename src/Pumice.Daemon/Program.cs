@@ -7,8 +7,8 @@ namespace Pumice.Daemon;
 
 /// <summary>
 /// Pumice 守护进程 CLI：
-///   pumice-daemon daemon [--port 47626] [--udp-port 47810] [--target-port 25565] [--no-discovery]
-///   pumice-daemon status | services | register | unregister | peers | offer | answer | link | shutdown | selftest
+///   pumice-daemon daemon [--port 47626] [--udp-port 47810] [--target-port 25565] [--no-discovery] [--no-auto-reconnect]
+///   pumice-daemon status | services | register | unregister | peers | offer | answer | link | retry | shutdown | selftest
 /// 控制面只监听 127.0.0.1，且不解析 RLRS-Protocol 业务语义。
 /// </summary>
 public static class Program
@@ -34,6 +34,7 @@ public static class Program
             case "offer": return await OfferAsync(opts).ConfigureAwait(false);
             case "answer": return await AnswerAsync(opts).ConfigureAwait(false);
             case "link": return await LinkAsync(opts).ConfigureAwait(false);
+            case "retry": return await RetryAsync(opts).ConfigureAwait(false);
             case "shutdown": return await CallAsync(opts, "POST", "/v1/shutdown", "{}").ConfigureAwait(false);
             case "selftest": return SelfTest(opts);
             case "help" or "--help" or "-h": return PrintHelp();
@@ -48,12 +49,15 @@ public static class Program
         Console.WriteLine("pumice-daemon —— Pumice P2P 守护进程与生态级服务表");
         Console.WriteLine();
         Console.WriteLine("  daemon [--port 47626] [--udp-port 47810] [--target-port 25565] [--no-discovery] [--label X]");
+        Console.WriteLine("         [--no-auto-reconnect] [--reconnect-base-ms 1000] [--reconnect-max-ms 30000]");
+        Console.WriteLine("         [--max-reconnect-attempts 0] [--connect-timeout-ms 5000]");
         Console.WriteLine("  status | services | peers | shutdown   [--port N]");
         Console.WriteLine("  register <service_name> <local_port> [--owner X] [--ttl-seconds N] [--port N]");
         Console.WriteLine("  unregister <service_name> [--owner X] [--port N]");
         Console.WriteLine("  offer [--try-stun] [--try-upnp] [--label X] [--port N]");
         Console.WriteLine("  answer <code> [--port N]");
         Console.WriteLine("  link (--code <code> | --peer-fingerprint <fp>) [--proxy-port N] [--port N]");
+        Console.WriteLine("  retry <link-id> [--port N]");
         Console.WriteLine("  selftest");
         Console.WriteLine();
         Console.WriteLine("服务名：rlrs / rlrs.<slug>（14 项注册表）/ xfer.<uuid>（按次数据面）");
@@ -63,7 +67,14 @@ public static class Program
 
     private static int RunDaemon(Options o)
     {
-        using var state = new DaemonState(o.UdpPort, o.TargetPort, startDiscovery: !o.NoDiscovery, label: o.Label);
+        var reconnect = new ReconnectPolicy(
+            Enabled: !o.NoAutoReconnect,
+            BaseDelay: o.ReconnectBaseMs is { } b ? TimeSpan.FromMilliseconds(b) : null,
+            MaxDelay: o.ReconnectMaxMs is { } m ? TimeSpan.FromMilliseconds(m) : null,
+            MaxAttempts: o.MaxReconnectAttempts ?? 0,
+            ConnectTimeout: o.ConnectTimeoutMs is { } c ? TimeSpan.FromMilliseconds(c) : null);
+        using var state = new DaemonState(o.UdpPort, o.TargetPort, startDiscovery: !o.NoDiscovery,
+                                          label: o.Label, reconnect: reconnect);
         using var shutdownSignal = new ManualResetEventSlim(false);
         LoopbackHttpServer server;
 
@@ -89,6 +100,11 @@ public static class Program
                 udp_port = state.UdpPort,
                 identity_fingerprint = state.Identity.Fingerprint,
                 discovery = state.Discovery is not null,
+                reconnect = new { enabled = reconnect.Enabled,
+                                  base_delay_ms = (int)reconnect.EffectiveBaseDelay.TotalMilliseconds,
+                                  max_delay_ms = (int)reconnect.EffectiveMaxDelay.TotalMilliseconds,
+                                  max_attempts = reconnect.EffectiveMaxAttempts,
+                                  connect_timeout_ms = (int)reconnect.EffectiveConnectTimeout.TotalMilliseconds },
                 link = new { can_initiate_quic = PlatformSupport.QuicLink.CanInitiateQuic,
                              can_host_quic = PlatformSupport.QuicLink.CanHostQuic },
             }));
@@ -185,6 +201,17 @@ public static class Program
         return await CallAsync(o, "POST", "/v1/links", JsonSerializer.Serialize(payload)).ConfigureAwait(false);
     }
 
+    private static async Task<int> RetryAsync(Options o)
+    {
+        if (o.Positional.Count < 1 || string.IsNullOrWhiteSpace(o.Positional[0]))
+        {
+            Console.Error.WriteLine("用法：pumice-daemon retry <link-id>");
+            return 2;
+        }
+        return await CallAsync(o, "POST", $"/v1/links/{Uri.EscapeDataString(o.Positional[0])}/retry", "{}")
+            .ConfigureAwait(false);
+    }
+
     private static int SelfTest(Options o)
     {
         int pass = 0, fail = 0;
@@ -214,6 +241,7 @@ public static class Program
             Check("status 声明版本与协议版本", r.GetProperty("version").GetString() == DaemonState.Version &&
                   r.GetProperty("protocol_version").GetString() == "1.0");
             Check("status 暴露 link 能力位", r.GetProperty("link").TryGetProperty("can_initiate_quic", out _));
+            Check("status 暴露自动重连策略", r.GetProperty("reconnect").GetProperty("enabled").GetBoolean());
         }
 
         string reg = Post("/v1/services", """{"name":"rlrs.basalt","port":8925,"owner":"basalt.exe"}""");
@@ -246,6 +274,11 @@ public static class Program
         public int UdpPort { get; init; } = P2POffer.DefaultUdpPort;
         public int TargetPort { get; init; } = 25565;
         public bool NoDiscovery { get; init; }
+        public bool NoAutoReconnect { get; init; }
+        public int? ReconnectBaseMs { get; init; }
+        public int? ReconnectMaxMs { get; init; }
+        public int? MaxReconnectAttempts { get; init; }
+        public int? ConnectTimeoutMs { get; init; }
         public string? Label { get; init; }
         public string? Owner { get; init; }
         public int? TtlSeconds { get; init; }
@@ -262,9 +295,10 @@ public static class Program
             var o = new Options();
             var positional = new List<string>();
             int? controlPort = null, udpPort = null, targetPort = null, ttl = null;
-            bool noDiscovery = false, tryStun = false, tryUpnp = false;
+            bool noDiscovery = false, noAutoReconnect = false, tryStun = false, tryUpnp = false;
             string? label = null, owner = null, code = null, fp = null;
-            int? proxyPort = null;
+            int? proxyPort = null, reconnectBaseMs = null, reconnectMaxMs = null, maxReconnectAttempts = null,
+                 connectTimeoutMs = null;
 
             for (int i = 0; i < list.Count; i++)
             {
@@ -282,6 +316,11 @@ public static class Program
                     case "--peer-fingerprint": fp = Next(); break;
                     case "--proxy-port": proxyPort = int.Parse(Next()); break;
                     case "--no-discovery": noDiscovery = true; break;
+                    case "--no-auto-reconnect": noAutoReconnect = true; break;
+                    case "--reconnect-base-ms": reconnectBaseMs = int.Parse(Next()); break;
+                    case "--reconnect-max-ms": reconnectMaxMs = int.Parse(Next()); break;
+                    case "--max-reconnect-attempts": maxReconnectAttempts = int.Parse(Next()); break;
+                    case "--connect-timeout-ms": connectTimeoutMs = int.Parse(Next()); break;
                     case "--try-stun": tryStun = true; break;
                     case "--try-upnp": tryUpnp = true; break;
                     default: positional.Add(a); break;
@@ -294,6 +333,11 @@ public static class Program
                 UdpPort = udpPort ?? P2POffer.DefaultUdpPort,
                 TargetPort = targetPort ?? 25565,
                 NoDiscovery = noDiscovery,
+                NoAutoReconnect = noAutoReconnect,
+                ReconnectBaseMs = reconnectBaseMs,
+                ReconnectMaxMs = reconnectMaxMs,
+                MaxReconnectAttempts = maxReconnectAttempts,
+                ConnectTimeoutMs = connectTimeoutMs,
                 Label = label,
                 Owner = owner,
                 TtlSeconds = ttl,

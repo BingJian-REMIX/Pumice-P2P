@@ -50,6 +50,14 @@ public sealed class DaemonControlPlane
         if (method == "GET" && path == "/v1/links")
             return ControlResponse.Ok(new { ok = true, links = _state.Links.Select(ToLinkDto).ToArray() });
         if (method == "POST" && path == "/v1/links") return LinkAsync(request.Body);
+        if (method == "POST" && path.EndsWith("/retry", StringComparison.Ordinal) &&
+            path.StartsWith("/v1/links/", StringComparison.Ordinal))
+        {
+            string id = path["/v1/links/".Length..^"/retry".Length];
+            return _state.RetryLink(id)
+                ? ControlResponse.Ok(new { ok = true, retried = id })
+                : ControlResponse.NotFound("E_NOT_FOUND", $"链路 {id} 不存在");
+        }
         if (method == "DELETE" && path.StartsWith("/v1/links/", StringComparison.Ordinal))
         {
             string id = path["/v1/links/".Length..];
@@ -247,13 +255,5 @@ public sealed class DaemonControlPlane
         }
     }
 
-    private static object ToLinkDto(LinkRecord record) => new
-    {
-        id = record.Id,
-        is_host = record.IsHost,
-        proxy_port = record.ProxyPort,
-        peer_fingerprint = record.PeerFingerprint,
-        peer_count = record.Link.PeerCount,
-        linked_at = record.LinkedAtUtc.ToString("O"),
-    };
+    private static object ToLinkDto(LinkRecord record) => record.ToDto();
 }

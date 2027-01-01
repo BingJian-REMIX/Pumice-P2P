@@ -153,7 +153,7 @@ int xferPort    = join.AddServiceProxy(RlrsServiceRoutes.ForTransfer(transferId)
 `auth.challenge/verify` 与 Lithic 令牌、`file.*` 状态机都属于 RLRS-Protocol 层，不在 Pumice 内实现 ——
 Pumice 只保证这些流能被正确按名字送到对应端口，以及未登记名字以 `0x5003` 明确拒绝。
 
-## Pumice 守护进程（产品化，v0.2.0）
+## Pumice 守护进程（产品化，v0.2.1）
 
 从类库升级为常驻服务：`src/Pumice.Daemon` 输出 `pumice-daemon`（`net10.0` 跨平台、零第三方依赖），
 只监听 `127.0.0.1` 的本地控制面，让生态成员统一注册服务与建立链路，而不必各自实现握手码与服务表。
@@ -170,21 +170,35 @@ pumice-daemon selftest
 
 | 路由 | 作用 |
 |---|---|
-| `GET /v1/status` | 版本、协议版本、`link.can_initiate_quic / can_host_quic`、服务表、链路列表 |
+| `GET /v1/status` | 版本、协议版本、`reconnect` 策略、`link.can_initiate_quic / can_host_quic`、服务表、链路列表（含 `reconnect.state`） |
 | `GET /v1/services`、`POST /v1/services`、`DELETE /v1/services/{name}` | 生态服务表查询/注册/注销 |
 | `GET /v1/peers` | 局域网 mDNS 发现列表（指纹、能力位、候选地址） |
 | `POST /v1/offer`、`POST /v1/answer` | 生成/解析 `CHERT2:` 握手码（跨网段人工分发，不做 rendezvous/中继） |
 | `POST /v1/links`、`DELETE /v1/links/{id}` | 按握手码或发现指纹建链/断开，自动挂接当前服务表 |
+| `POST /v1/links/{id}/retry` | 唤醒退避中的重连，或重启已达重试上限的链路（`pumice-daemon retry <link-id>`） |
 | `POST /v1/shutdown` | 优雅退出 |
 
 **服务表契约（`PumiceServiceRegistry`）**：
 - 名称严格限定为 `rlrs`（Brain 汇流）、`rlrs.<slug>`（14 项注册表内，见 `RlrsServiceRoutes.IsAppService`）、
   `xfer.<uuid>`（文件流转数据面按次服务，缺省 TTL 10 分钟）；表外名字拒绝并返回 `E_ROUTE_NOT_FOUND`。
 - `owner` 保护：带 owner 注册的服务只能由同一 owner 更新或注销，否则 `E_FORBIDDEN`（HTTP 403）。
-- `BuildStaticSnapshot()` 喂给 `AutoLinkOptions.Services`，`ResolveService` 回调喂给 `ResolveService`，
-  静态控制面与动态数据面共用同一条 QUIC 隧道；未登记服务仍由 `P2PTunnel` 以 `0x5003` 明确中止。
+- `LiveView` 是实时 `IReadOnlyDictionary<string,int>` 视图，直接喂给 `AutoLinkOptions.Services`：
+  每条具名流到达时才查表，在线注册/注销与断线重连后自动重挂当前服务；`ResolveService` 回调负责
+  按次数据面服务；未登记服务仍由 `P2PTunnel` 以 `0x5003` 明确中止。`BuildStaticSnapshot()` 保留给
+  需要固定快照的调用方。
 - `status` 的 `identity_fingerprint` 按 32 字节公钥 `u` 计算（与 `LanDiscovery` 一致），
   握手码内的 `fingerprint` 按 64 字节 `u‖y` 计算（与 `P2POffer.Encode/TryDecode` 一致）。
+
+**断线自动重连与断线重挂（v0.2.1）**：
+- 加入者收到 `LinkLost` 后自动退避重连（默认 1s→30s 指数退避、无限次；可设 `--no-auto-reconnect`、
+  `--reconnect-base-ms`、`--reconnect-max-ms`、`--max-reconnect-attempts`、`--connect-timeout-ms`），
+  优先复用上次成功的对端地址并保留原本地代理端口，客户端无需改地址。
+- 房主侧 QUIC 监听不拆建：断线只关掉那条连接，服务表是 `LiveView`，断线期间新增的服务立即生效，
+  同时不会误伤中枢上其它已连接设备；加入者回连后自动接上当前服务表。
+- 类库层 `P2PTunnel` 仍以 `LinkLost` 把重连决定权交给调用方；新增 `ConnectTimeout`（默认 5s），
+  避免单个失效候选地址无限挂住；`WaitForCleanupAsync()` 供后台服务在重绑端口前等待异步收尾。
+- `/v1/status` 与 `/v1/links` 暴露 `reconnect.state`（`connected / reconnecting / failed`）、`attempts`、
+  `last_error`、`last_reconnected_at`，可用 `pumice-daemon retry <link-id>` 立即唤醒重试。
 
 **仍未落地（P0 剩余项）**：Windows/macOS 图形托盘、`Lithic` 身份签名验签接入、
 Rust/TS/Kotlin 跨语言 SDK、`0.1.0` 发布到 nuget.org、Android 加入者方案（dotnet/runtime#115450）。
