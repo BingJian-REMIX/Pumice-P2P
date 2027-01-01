@@ -9,6 +9,8 @@ obj/
 artifacts/
 *.nupkg
 *.snupkg
+# 随仓本地 NuGet 源要跟踪（未发布到 nuget.org 的 Lithic.Client / Rlrs.Protocol）
+!third_party/nuget/*.nupkg
 
 # 测试与覆盖率
 TestResults/

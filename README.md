@@ -153,10 +153,13 @@ int xferPort    = join.AddServiceProxy(RlrsServiceRoutes.ForTransfer(transferId)
 `auth.challenge/verify` 与 Lithic 令牌、`file.*` 状态机都属于 RLRS-Protocol 层，不在 Pumice 内实现 ——
 Pumice 只保证这些流能被正确按名字送到对应端口，以及未登记名字以 `0x5003` 明确拒绝。
 
-## Pumice 守护进程（产品化，v0.2.2）
+## Pumice 守护进程（产品化，v0.3.0）
 
-从类库升级为常驻服务：`src/Pumice.Daemon` 输出 `pumice-daemon`（`net10.0` 跨平台、零第三方依赖），
+从类库升级为常驻服务：`src/Pumice.Daemon` 输出 `pumice-daemon`（`net10.0` 跨平台），
 只监听 `127.0.0.1` 的本地控制面，让生态成员统一注册服务与建立链路，而不必各自实现握手码与服务表。
+核心类库 `Pumice.P2P` 仍零第三方依赖（只用 BCL）；守护进程为可选 Lithic 令牌验签引用
+`Lithic.Client 0.2.0`（Ed25519 / `BouncyCastle.Cryptography`）与 `Rlrs.Protocol 1.0.1`，随仓
+`third_party/nuget` 提供未发布包，见仓根 `NuGet.config`。
 
 ```bash
 dotnet run --project src/Pumice.Daemon -- daemon --port 47626 --udp-port 47810
@@ -171,7 +174,7 @@ pumice-daemon selftest
 
 | 路由 | 作用 |
 |---|---|
-| `GET /v1/status` | 版本、协议版本、`reconnect` 策略、`link.can_initiate_quic / can_host_quic`、服务表、链路列表（含 `reconnect.state`） |
+| `GET /v1/status` | 版本、协议版本、`reconnect` 策略、`link.can_initiate_quic / can_host_quic`、`auth`（令牌门模式与签发者信息）、服务表、链路列表（含 `reconnect.state`） |
 | `GET /v1/services`、`POST /v1/services`、`DELETE /v1/services/{name}` | 生态服务表查询/注册/注销 |
 | `GET /v1/peers` | 局域网 mDNS 发现列表（指纹、能力位、候选地址） |
 | `POST /v1/offer`、`POST /v1/answer` | 生成/解析 `CHERT2:` 握手码（跨网段人工分发，不做 rendezvous/中继） |
@@ -208,9 +211,28 @@ pumice-daemon selftest
 这条通道让 `Rlrs.Protocol` SDK 能经守护进程与 QUIC 隧道跑通真实双端生态调用（见
 `RLRS-Protocol/dotnet/tools/RlrsE2E`）。
 
-**仍未落地（P0 剩余项）**：Windows/macOS 图形托盘、`Lithic` 身份签名验签接入、
-Rust/TS/Kotlin 跨语言 SDK、`0.1.0` 发布到 nuget.org、Android 加入者方案（dotnet/runtime#115450）。
-守护进程本身**不解析 RLRS-Protocol 的 JSON-RPC 信封、action 或权限**，这些由生态应用层承担。
+**可选 Lithic 令牌门（v0.3.0）**：给守护进程传 `--lithic-issuer ed25519:<base64url>`
+（Lithic 的令牌签发公钥，即其界面展示的 PublicDigest）后，控制面的写操作（`POST`/`DELETE`：
+服务注册/注销、生成握手码、建链、挂代理、关机）必须带 `Authorization: Bearer <token>`，
+由 `Lithic.Client` 的 `LithicTokenAuthority.ForVerifier` 离线做 Ed25519 验签（签名、有效期、
+`app_id` 登记，可选 `--lithic-allowed-apps rlrs.chert,rlrs.basalt` 调用方白名单）。
+缺令牌或格式错返回 401 `E_AUTH_REQUIRED`，令牌无效/过期/签发者不符返回 401 `E_AUTH_FAILED`，
+白名单外返回 403 `E_FORBIDDEN`。`GET` 读操作保持开放；`/v1/status` 的 `auth` 字段暴露
+`{mode: "lithic", require_token, issuer_public_digest, issuer_fingerprint, allowed_apps}`，
+未启用时为 `{mode: "loopback-open", require_token: false}`。CLI 侧用 `--token <t>` 或
+`--token-file <path>` 携带令牌。令牌门只验证调用方身份令牌本身，不解析业务信封/action/权限。
+
+```bash
+pumice-daemon daemon --lithic-issuer "ed25519:..." --lithic-allowed-apps rlrs.chert
+pumice-daemon register rlrs.chert 8930 --token "$TOKEN"
+pumice-daemon shutdown --token-file token.txt
+```
+
+**仍未落地（P0 剩余项）**：Windows/macOS 图形托盘、Rust/TS/Kotlin 跨语言 SDK、
+`0.1.0` 发布到 nuget.org、Android 加入者方案（dotnet/runtime#115450）；
+Agate 侧调用 `LithicProtocolClient`（Git 凭据 / `lithic.signChallenge`）仍待接入。
+守护进程本身**不解析 RLRS-Protocol 的 JSON-RPC 信封、action 或权限**，这些由生态应用层承担；
+Lithic 令牌门只对调用方令牌做 Ed25519 验签。
 
 ## 连接状态与故障处理
 
@@ -397,10 +419,10 @@ dotnet test  Pumice.P2P.slnx
 CI 在 Windows / Ubuntu / macOS 三平台跑同一套用例（`.github/workflows/ci.yml`）。  
 平台能力缺失时，相关用例内部先查 `PlatformSupport` 再决定跳过，不会把流水线判红。
 
-单测共 134 项（类库 118 + 守护进程 16），覆盖握手码编解码与篡改检测、身份派生与挑战应答、
+单测共 147 项（类库 118 + 守护进程 29），覆盖握手码编解码与篡改检测、身份派生与挑战应答、
 STUN 报文构造与解析、打洞包构造、生态服务表与 owner/TTL 路由、loopback 控制面 HTTP 契约、
-断线自动重连与具名服务代理重挂。`pumice-daemon selftest` 另提供 11 项免双机端到端自检。
-真正跨 NAT 的连通性只能双机实测。
+断线自动重连与具名服务代理重挂、Lithic Ed25519 令牌门（缺令牌/篡改/过期/异签发者/白名单/格式错）。
+`pumice-daemon selftest` 另提供 17 项免双机端到端自检。真正跨 NAT 的连通性只能双机实测。
 
 ## 发布为 NuGet 包
 
@@ -408,8 +430,9 @@ STUN 报文构造与解析、打洞包构造、生态服务表与 owner/TTL 路�
 dotnet pack src/Pumice.P2P/Pumice.P2P.csproj -c Release -o artifacts
 ```
 
-首版包版本 `0.1.0` 对应当前实现 v0.2.2（含 RLRS-Protocol 服务路由、自动重连与具名服务代理）；
-尚未发布到 nuget.org。
+首版包版本 `0.1.0` 对应类库实现 v0.2.2（含 RLRS-Protocol 服务路由、自动重连与具名服务代理）；
+守护进程 v0.3.0 新增可选 Lithic 令牌门，依赖 `Lithic.Client 0.2.0`（随仓 `third_party/nuget` 本地源）。
+两者均尚未发布到 nuget.org。
 
 
 ## 与 Chert 启动器的关系

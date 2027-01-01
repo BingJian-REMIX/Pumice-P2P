@@ -6,7 +6,17 @@ using System.Text.Json;
 namespace Pumice.Daemon;
 
 /// <summary>本机控制面的一个 HTTP 请求。</summary>
-public sealed record ControlRequest(string Method, string Path, string? Query, string Body);
+public sealed record ControlRequest(
+    string Method,
+    string Path,
+    string? Query,
+    string Body,
+    IReadOnlyDictionary<string, string>? Headers = null)
+{
+    /// <summary>按名称取请求头（大小写不敏感）；不存在或未解析请求头时返回 null。</summary>
+    public string? Header(string name)
+        => Headers is not null && Headers.TryGetValue(name, out var value) ? value : null;
+}
 
 /// <summary>本机控制面的一个 HTTP 响应。</summary>
 public sealed record ControlResponse(int StatusCode, object Body)
@@ -14,6 +24,7 @@ public sealed record ControlResponse(int StatusCode, object Body)
     public static ControlResponse Ok(object body) => new(200, body);
     public static ControlResponse Created(object body) => new(201, body);
     public static ControlResponse BadRequest(string code, string message) => Error(400, code, message);
+    public static ControlResponse Unauthorized(string code, string message) => Error(401, code, message);
     public static ControlResponse Forbidden(string code, string message) => Error(403, code, message);
     public static ControlResponse NotFound(string code, string message) => Error(404, code, message);
     public static ControlResponse Unavailable(string code, string message) => Error(503, code, message);
@@ -86,12 +97,18 @@ public sealed class LoopbackHttpServer : IDisposable
                 var parts = requestLine.Split(' ', 3);
                 if (parts.Length < 2) return;
 
+                var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                 int contentLength = 0;
                 string? line;
                 while (!string.IsNullOrEmpty(line = await reader.ReadLineAsync().ConfigureAwait(false)))
                 {
-                    if (line.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase) &&
-                        int.TryParse(line["Content-Length:".Length..].Trim(), out int len))
+                    int colon = line.IndexOf(':');
+                    if (colon <= 0) continue;
+                    string name = line[..colon].Trim();
+                    string value = line[(colon + 1)..].Trim();
+                    headers[name] = value;
+                    if (name.Equals("Content-Length", StringComparison.OrdinalIgnoreCase) &&
+                        int.TryParse(value, out int len))
                         contentLength = len;
                 }
                 if (contentLength < 0 || contentLength > MaxBodyBytes)
@@ -113,7 +130,7 @@ public sealed class LoopbackHttpServer : IDisposable
                 ControlResponse response;
                 try
                 {
-                    response = _handler(new ControlRequest(parts[0].ToUpperInvariant(), path, query, body));
+                    response = _handler(new ControlRequest(parts[0].ToUpperInvariant(), path, query, body, headers));
                 }
                 catch (Exception ex)
                 {
@@ -145,8 +162,9 @@ public sealed class LoopbackHttpServer : IDisposable
         byte[] bytes = new UTF8Encoding(false).GetBytes(json);
         string reason = response.StatusCode switch
         {
-            200 => "OK", 201 => "Created", 400 => "Bad Request", 403 => "Forbidden",
-            404 => "Not Found", 500 => "Internal Server Error", 503 => "Service Unavailable",
+            200 => "OK", 201 => "Created", 400 => "Bad Request", 401 => "Unauthorized",
+            403 => "Forbidden", 404 => "Not Found", 500 => "Internal Server Error",
+            503 => "Service Unavailable",
             _ => "OK"
         };
         await writer.WriteAsync($"HTTP/1.1 {response.StatusCode} {reason}\r\n").ConfigureAwait(false);

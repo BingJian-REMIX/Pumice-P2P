@@ -78,7 +78,7 @@ public sealed record LinkRecord(string Id, string PeerFingerprint)
 /// </summary>
 public sealed class DaemonState : IDisposable
 {
-    public const string Version = "0.2.2";
+    public const string Version = "0.3.0";
     public const string ProtocolVersion = RlrsServiceRoutes.ProtocolVersion;
 
     private readonly object _gate = new();
@@ -292,7 +292,7 @@ public sealed class DaemonState : IDisposable
     }
 
     /// <summary>控制面 /v1/status 的响应体。</summary>
-    public object Status()
+    public object Status(object? auth = null)
     {
         var caps = PlatformSupport.QuicLink;
         return new
@@ -303,6 +303,7 @@ public sealed class DaemonState : IDisposable
             udp_port = UdpPort,
             target_port = TargetPort,
             identity_fingerprint = Identity.Fingerprint,
+            auth = auth ?? LithicTokenGate.OpenDescriptor(),
             reconnect = new
             {
                 enabled = Reconnect.Enabled,

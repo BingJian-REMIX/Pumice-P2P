@@ -7,18 +7,21 @@ namespace Pumice.Daemon;
 /// Pumice 守护进程本机控制面路由（loopback HTTP / JSON）。
 /// <para>
 /// 只暴露链路层能力：状态、服务表注册/注销、局域网发现、握手码、建链与关闭。
-/// RLRS-Protocol 的 JSON-RPC 信封、action、令牌与文件状态机属于生态应用层，不在此实现。
+/// RLRS-Protocol 的 JSON-RPC 信封、action、令牌与文件状态机属于生态应用层，不在此实现；
+/// 可选的 <see cref="LithicTokenGate"/> 只对调用方身份令牌做 Ed25519 离线验签。
 /// </para>
 /// </summary>
 public sealed class DaemonControlPlane
 {
     private readonly DaemonState _state;
     private readonly Action _shutdown;
+    private readonly LithicTokenGate? _lithicGate;
 
-    public DaemonControlPlane(DaemonState state, Action shutdown)
+    public DaemonControlPlane(DaemonState state, Action shutdown, LithicTokenGate? lithicGate = null)
     {
         _state = state;
         _shutdown = shutdown;
+        _lithicGate = lithicGate;
     }
 
     public ControlResponse Handle(ControlRequest request)
@@ -26,7 +29,11 @@ public sealed class DaemonControlPlane
         string path = request.Path.TrimEnd('/');
         string method = request.Method;
 
-        if (method == "GET" && path == "/v1/status") return ControlResponse.Ok(_state.Status());
+        if (_lithicGate is not null && !_lithicGate.TryAuthorize(request, out _, out var denied))
+            return denied!;
+
+        if (method == "GET" && path == "/v1/status")
+            return ControlResponse.Ok(_state.Status(_lithicGate?.Describe() ?? LithicTokenGate.OpenDescriptor()));
         if (method == "GET" && path == "/v1/services")
             return ControlResponse.Ok(new { ok = true, services = _state.Services.Snapshot() });
         if (method == "POST" && path == "/v1/services") return RegisterService(request.Body);

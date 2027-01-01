@@ -1,7 +1,10 @@
 using System.Net;
 using System.Text;
 using System.Text.Json;
+using Lithic.Client;
+using Lithic.Client.Auth;
 using Pumice.P2P;
+using Rlrs.Protocol;
 
 namespace Pumice.Daemon;
 
@@ -52,6 +55,7 @@ public static class Program
         Console.WriteLine("  daemon [--port 47626] [--udp-port 47810] [--target-port 25565] [--no-discovery] [--label X]");
         Console.WriteLine("         [--no-auto-reconnect] [--reconnect-base-ms 1000] [--reconnect-max-ms 30000]");
         Console.WriteLine("         [--max-reconnect-attempts 0] [--connect-timeout-ms 5000]");
+        Console.WriteLine("         [--lithic-issuer ed25519:<base64url>] [--lithic-allowed-apps rlrs.chert,...]");
         Console.WriteLine("  status | services | peers | shutdown   [--port N]");
         Console.WriteLine("  register <service_name> <local_port> [--owner X] [--ttl-seconds N] [--port N]");
         Console.WriteLine("  unregister <service_name> [--owner X] [--port N]");
@@ -62,6 +66,7 @@ public static class Program
         Console.WriteLine("  proxy <link-id> <service_name> [--proxy-port N] [--port N]");
         Console.WriteLine("  selftest");
         Console.WriteLine();
+        Console.WriteLine("  --token <token> | --token-file <path>   写操作携带 Lithic 令牌（--lithic-issuer 启用门时必填）");
         Console.WriteLine("服务名：rlrs / rlrs.<slug>（14 项注册表）/ xfer.<uuid>（按次数据面）");
         Console.WriteLine("边界：只做字节流路由与链路管理；RLRS-Protocol 语义由生态应用层实现。");
         return 0;
@@ -69,6 +74,20 @@ public static class Program
 
     private static int RunDaemon(Options o)
     {
+        LithicTokenGate? lithicGate = null;
+        if (!string.IsNullOrWhiteSpace(o.LithicIssuer))
+        {
+            try
+            {
+                lithicGate = LithicTokenGate.FromDigest(o.LithicIssuer, o.LithicAllowedApps);
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine("--lithic-issuer 配置无效：" + ex.Message);
+                return 2;
+            }
+        }
+
         var reconnect = new ReconnectPolicy(
             Enabled: !o.NoAutoReconnect,
             BaseDelay: o.ReconnectBaseMs is { } b ? TimeSpan.FromMilliseconds(b) : null,
@@ -83,7 +102,7 @@ public static class Program
         try
         {
             server = new LoopbackHttpServer(IPAddress.Loopback, o.ControlPort,
-                new DaemonControlPlane(state, () => shutdownSignal.Set()).Handle);
+                new DaemonControlPlane(state, () => shutdownSignal.Set(), lithicGate).Handle);
         }
         catch (Exception ex)
         {
@@ -109,6 +128,7 @@ public static class Program
                                   connect_timeout_ms = (int)reconnect.EffectiveConnectTimeout.TotalMilliseconds },
                 link = new { can_initiate_quic = PlatformSupport.QuicLink.CanInitiateQuic,
                              can_host_quic = PlatformSupport.QuicLink.CanHostQuic },
+                auth = lithicGate?.Describe() ?? LithicTokenGate.OpenDescriptor(),
             }));
             Console.Out.Flush();
 
@@ -122,10 +142,23 @@ public static class Program
 
     private static async Task<int> CallAsync(Options o, string method, string path, string? body = null)
     {
+        string? token = o.Token;
+        if (token is null && !string.IsNullOrWhiteSpace(o.TokenFile))
+        {
+            try { token = File.ReadAllText(o.TokenFile).Trim(); }
+            catch (Exception ex)
+            {
+                Console.WriteLine(JsonSerializer.Serialize(new { ok = false, error = "读取 --token-file 失败：" + ex.Message }));
+                return 2;
+            }
+        }
+
         try
         {
             using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
             using var req = new HttpRequestMessage(new HttpMethod(method), $"http://127.0.0.1:{o.ControlPort}{path}");
+            if (!string.IsNullOrWhiteSpace(token))
+                req.Headers.TryAddWithoutValidation("Authorization", "Bearer " + token);
             if (body is not null) req.Content = new StringContent(body, Encoding.UTF8, "application/json");
             using var resp = await client.SendAsync(req).ConfigureAwait(false);
             string text = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
@@ -278,6 +311,58 @@ public static class Program
             .Content.ReadAsStringAsync().GetAwaiter().GetResult();
         Check("未知路由返回 E_ROUTE_NOT_FOUND", badRoute.Contains("E_ROUTE_NOT_FOUND"), badRoute);
 
+        // ===== 可选 Lithic 令牌门：Lithic.Client 的 LithicTokenAuthority.ForVerifier 离线验签 =====
+        var (issuerSeed, issuerPub) = Ed25519Helper.GenerateKeyPair();
+        var issuer = new LithicTokenAuthority(issuerSeed);
+        var gate = LithicTokenGate.FromPublicKey(issuerPub, new[] { AppIds.Chert });
+        using var gatedState = new DaemonState(0, 25565, startDiscovery: false);
+        using var gatedServer = new LoopbackHttpServer(IPAddress.Loopback, 0,
+            new DaemonControlPlane(gatedState, () => { }, gate).Handle);
+        string gatedRoot = $"http://127.0.0.1:{gatedServer.Port}";
+        using var gatedClient = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+
+        (int Code, string Body) GatedPost(string path, string body, string? bearer)
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Post, gatedRoot + path)
+            {
+                Content = new StringContent(body, Encoding.UTF8, "application/json"),
+            };
+            if (bearer is not null) req.Headers.TryAddWithoutValidation("Authorization", "Bearer " + bearer);
+            using var resp = gatedClient.Send(req);
+            return ((int)resp.StatusCode, resp.Content.ReadAsStringAsync().GetAwaiter().GetResult());
+        }
+
+        string gStatus = gatedClient.GetStringAsync(gatedRoot + "/v1/status").GetAwaiter().GetResult();
+        Check("Lithic 门：status 暴露 auth.mode=lithic 与签发者摘要",
+            gStatus.Contains("\"mode\":\"lithic\"") && gStatus.Contains(issuer.PublicDigest), gStatus);
+
+        var noToken = GatedPost("/v1/services", """{"name":"rlrs.chert","port":8930}""", null);
+        Check("Lithic 门：无令牌写操作被拒（401 E_AUTH_REQUIRED）",
+            noToken.Code == 401 && noToken.Body.Contains("E_AUTH_REQUIRED"), noToken.Body);
+
+        string ValidToken(string appId) => issuer.IssueToken(new AuthToken(
+            appId, Guid.NewGuid().ToString(), Array.Empty<string>(), AccessLevel.L1,
+            DateTimeOffset.UtcNow.AddMinutes(5).ToUnixTimeSeconds(), "selftest"));
+
+        var withToken = GatedPost("/v1/services", """{"name":"rlrs.chert","port":8930}""", ValidToken(AppIds.Chert));
+        Check("Lithic 门：有效 Ed25519 令牌放行写操作",
+            withToken.Code == 201 && withToken.Body.Contains("\"ok\":true"), withToken.Body);
+
+        var offList = GatedPost("/v1/services", """{"name":"rlrs.basalt","port":8925}""", ValidToken(AppIds.Basalt));
+        Check("Lithic 门：白名单外 app 返回 403 E_FORBIDDEN",
+            offList.Code == 403 && offList.Body.Contains("E_FORBIDDEN"), offList.Body);
+
+        string expiredToken = issuer.IssueToken(new AuthToken(
+            AppIds.Chert, Guid.NewGuid().ToString(), Array.Empty<string>(), AccessLevel.L1,
+            DateTimeOffset.UtcNow.AddMinutes(-5).ToUnixTimeSeconds(), "selftest"));
+        var expired = GatedPost("/v1/services", """{"name":"rlrs.chert","port":8931}""", expiredToken);
+        Check("Lithic 门：过期令牌被拒（401 E_AUTH_FAILED）",
+            expired.Code == 401 && expired.Body.Contains("E_AUTH_FAILED"), expired.Body);
+
+        var tampered = GatedPost("/v1/services", """{"name":"rlrs.chert","port":8932}""", "AAAA." + ValidToken(AppIds.Chert));
+        Check("Lithic 门：篡改令牌被拒（401 E_AUTH_FAILED）",
+            tampered.Code == 401 && tampered.Body.Contains("E_AUTH_FAILED"), tampered.Body);
+
         Console.WriteLine($"Pumice 守护进程自检：{pass} PASS / {fail} FAIL");
         return fail == 0 ? 0 : 1;
     }
@@ -301,6 +386,10 @@ public static class Program
         public string? Code { get; init; }
         public string? PeerFingerprint { get; init; }
         public int? ProxyPort { get; init; }
+        public string? LithicIssuer { get; init; }
+        public List<string>? LithicAllowedApps { get; init; }
+        public string? Token { get; init; }
+        public string? TokenFile { get; init; }
         public List<string> Positional { get; init; } = [];
 
         public static Options Parse(IEnumerable<string> args)
@@ -311,6 +400,8 @@ public static class Program
             int? controlPort = null, udpPort = null, targetPort = null, ttl = null;
             bool noDiscovery = false, noAutoReconnect = false, tryStun = false, tryUpnp = false;
             string? label = null, owner = null, code = null, fp = null;
+            string? lithicIssuer = null, token = null, tokenFile = null;
+            List<string>? lithicAllowedApps = null;
             int? proxyPort = null, reconnectBaseMs = null, reconnectMaxMs = null, maxReconnectAttempts = null,
                  connectTimeoutMs = null;
 
@@ -337,6 +428,12 @@ public static class Program
                     case "--connect-timeout-ms": connectTimeoutMs = int.Parse(Next()); break;
                     case "--try-stun": tryStun = true; break;
                     case "--try-upnp": tryUpnp = true; break;
+                    case "--lithic-issuer": lithicIssuer = Next(); break;
+                    case "--lithic-allowed-apps":
+                        lithicAllowedApps = Next().Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList();
+                        break;
+                    case "--token": token = Next(); break;
+                    case "--token-file": tokenFile = Next(); break;
                     default: positional.Add(a); break;
                 }
             }
@@ -360,6 +457,10 @@ public static class Program
                 Code = code,
                 PeerFingerprint = fp,
                 ProxyPort = proxyPort,
+                LithicIssuer = lithicIssuer,
+                LithicAllowedApps = lithicAllowedApps,
+                Token = token,
+                TokenFile = tokenFile,
                 Positional = positional,
             };
         }

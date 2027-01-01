@@ -8,13 +8,23 @@
     <LangVersion>latest</LangVersion>
     <AssemblyName>pumice-daemon</AssemblyName>
     <RootNamespace>Pumice.Daemon</RootNamespace>
-    <Version>0.2.2</Version>
+    <Version>0.3.0</Version>
     <Description>Pumice P2P 守护进程：本地 loopback 控制面、生态级多服务表注册、断线自动重连与链路管理</Description>
     <IsPackable>false</IsPackable>
   </PropertyGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\Pumice.P2P\Pumice.P2P.csproj" />
+  </ItemGroup>
+
+  <!--
+    Lithic 令牌验签（可选启用）：用 Lithic.Client 的 LithicTokenAuthority.ForVerifier
+    对守护进程控制面的 Ed25519 令牌做离线验签。只加到守护进程；Pumice.P2P 仍保持零 NuGet 依赖。
+    随仓 third_party/nuget 附 Lithic.Client / Rlrs.Protocol 包（见仓根 NuGet.config）。
+  -->
+  <ItemGroup>
+    <PackageReference Include="Lithic.Client" Version="0.2.0" />
+    <PackageReference Include="Rlrs.Protocol" Version="1.0.1" />
   </ItemGroup>
 
   <ItemGroup>
